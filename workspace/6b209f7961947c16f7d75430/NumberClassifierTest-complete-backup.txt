@@ -1,0 +1,27 @@
+package com.example;
+
+import org.junit.jupiter.api.Test;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+
+public class NumberClassifierTest {
+
+    @Test
+    public void testClassifyNegative() {
+        assertEquals("negative", NumberClassifier.classify(-1));
+    }
+
+    @Test
+    public void testClassifyZero() {
+        assertEquals("zero", NumberClassifier.classify(0));
+    }
+
+    @Test
+    public void testClassifyPositiveEven() {
+        assertEquals("positive even", NumberClassifier.classify(2));
+    }
+
+    @Test
+    public void testClassifyPositiveOdd() {
+        assertEquals("positive odd", NumberClassifier.classify(3));
+    }
+}
