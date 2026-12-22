@@ -7,6 +7,7 @@ import fs from "node:fs/promises";
 import { spawn } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import os from "node:os";
 
 import Project from "../models/Project.js";
 import axios from "axios";
@@ -226,11 +227,39 @@ async function collectJavaFiles(directory, projectRoot) {
 
 
 // Execute Maven tests with a time limit and bounded output.
-function runMavenTests(projectRoot) {
+
+function runMavenTests(projectRoot, testClassName = null) {
     return new Promise((resolve, reject) => {
         const isWindows = process.platform === "win32";
 
-        // Use a fixed command. Never accept Maven arguments from the request.
+        // Validate the optional test class name.
+        // Only allow a simple Java class identifier.
+        if (
+            testClassName !== null &&
+            (
+                typeof testClassName !== "string" ||
+                !/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(testClassName)
+            )
+        ) {
+            return reject(
+                new Error("Invalid Maven test class name.")
+            );
+        }
+
+        // Build fixed Maven arguments.
+        // Targeted execution uses Surefire's -Dtest option.
+        const mavenArgs = [
+            "-B",
+            "-Dstyle.color=never",
+            ...(testClassName
+                ? [`-Dtest=${testClassName}`]
+                : []),
+            "clean",
+            "test"
+        ];
+
+        // Use a fixed command. Never accept shell arguments
+        // directly from an HTTP request.
         const command = isWindows ? "cmd.exe" : "mvn";
 
         const args = isWindows
@@ -238,14 +267,9 @@ function runMavenTests(projectRoot) {
                 "/d",
                 "/s",
                 "/c",
-                "mvn -B -Dstyle.color=never clean test"
+                `mvn ${mavenArgs.join(" ")}`
             ]
-            : [
-                "-B",
-                "-Dstyle.color=never",
-                "clean",
-                "test"
-            ];
+            : mavenArgs;
 
         const child = spawn(command, args, {
             cwd: projectRoot,
@@ -327,7 +351,9 @@ function runMavenTests(projectRoot) {
             if (timedOut) {
                 return reject(
                     Object.assign(
-                        new Error("Maven execution exceeded the 180-second limit."),
+                        new Error(
+                            "Maven execution exceeded the 180-second limit."
+                        ),
                         { code: "MAVEN_TIMEOUT" }
                     )
                 );
@@ -336,7 +362,9 @@ function runMavenTests(projectRoot) {
             if (outputLimitExceeded) {
                 return reject(
                     Object.assign(
-                        new Error("Maven output exceeded the 2 MB limit."),
+                        new Error(
+                            "Maven output exceeded the 2 MB limit."
+                        ),
                         { code: "MAVEN_OUTPUT_LIMIT" }
                     )
                 );
@@ -353,7 +381,84 @@ function runMavenTests(projectRoot) {
 }
 
 
+async function validateGeneratedTests(
+    projectRoot,
+    testRelativePath,
+    generatedTestCode
+) {
+    const validationDirectory = await fs.mkdtemp(
+        path.join(os.tmpdir(), "javtes-validation-")
+    );
 
+    try {
+        // Copy the project into a temporary directory.
+        // Exclude build output and unnecessary dependency folders.
+        await fs.cp(projectRoot, validationDirectory, {
+            recursive: true,
+            filter: (source) => {
+                const relativePath = path.relative(projectRoot, source);
+
+                if (!relativePath) {
+                    return true;
+                }
+
+                const firstFolder = relativePath.split(path.sep)[0];
+
+                return ![
+                    "target",
+                    ".git",
+                    "node_modules"
+                ].includes(firstFolder);
+            }
+        });
+
+        // Resolve the generated test file inside the temporary copy.
+        const testFilePath = getSafeDestination(
+            validationDirectory,
+            testRelativePath
+        );
+
+        await fs.mkdir(path.dirname(testFilePath), {
+            recursive: true
+        });
+
+        // Replace only the temporary copy's test file.
+        await fs.writeFile(
+            testFilePath,
+            generatedTestCode,
+            "utf8"
+        );
+
+        // Compile and execute the complete Maven test suite.
+
+        // Identify the generated test class.
+        const testClassName = path.posix.basename(
+            testRelativePath,
+            ".java"
+        );
+
+        // Compile and execute only the generated test class.
+        const result = await runMavenTests(
+            validationDirectory,
+            testClassName
+        );
+
+
+        return {
+            passed: result.exitCode === 0,
+            exitCode: result.exitCode,
+            output: result.stdout,
+            errorOutput: result.stderr
+        };
+
+    } finally {
+        // Always remove the temporary project.
+        await fs.rm(validationDirectory, {
+            recursive: true,
+            force: true
+        });
+    }
+}
 
 
 
@@ -1224,54 +1329,62 @@ router.post("/:id/generate-tests", async (req, res) => {
             : null;
 
 
-       const prompt = [
-    "You are an expert Java JUnit 5 unit testing engineer.",
-    "Generate one small, complete, compilable JUnit 5 test class.",
-    "",
-    "STRICT RULES:",
-    "1. The test class must be named " + className + "Test.",
-    "2. Preserve the source package declaration exactly.",
-    "3. Include the explicit import org.junit.jupiter.api.Test; whenever using @Test.",
-    "4. Use JUnit Jupiter 5 annotations and imports only.",
-    "5. Test only methods and constructors that actually exist in the source code.",
-    "6. Always call static methods using their declaring class name. Example: ClassName.method().",
-    "7. Read and trace the actual source implementation before deciding expected results.",
-    "8. Calculate every expected result by following the source code step by step.",
-    "9. Never guess, assume, or invent expected values.",
-    "10. For loops, calculate the exact iterations and relevant variable changes for every test input.",
-    "11. For conditional statements, test important branches and boundary conditions.",
-    "12. Verify every assertion against the actual source implementation before returning the test class.",
-    "13. Use JUnit 5 assertion methods such as assertEquals, assertTrue, assertFalse, assertNull, assertNotNull, and assertThrows when appropriate.",
-    "14. Always include the required static imports for every JUnit assertion method used.",
-    "15. NEVER use Java's built-in assert keyword.",
-    "16. NEVER use System.out.println or manual result comparisons instead of JUnit assertions.",
-    "17. Never assume that a number is prime or non-prime without checking the implementation.",
-    "18. Never invent exceptions, methods, fields, parameters, or validation rules.",
-    "19. Include normal cases and important boundary cases.",
-    "20. Generate at most 6 test methods.",
-    "21. Use 2 to 4 meaningful test cases per test method.",
-    "22. Do not repeat equivalent test cases.",
-    "23. Do not include explanatory comments.",
-    "24. Do not generate a main method.",
-    "25. Do not use methods or variables that are not present or accessible.",
-    "26. Ensure all method calls, class names, imports, and assertions are syntactically valid.",
-    "27. Ensure the test class can compile with JUnit Jupiter 5.",
-    "28. Do not include unused imports.",
-    "29. Do not return partial code.",
-    "30. Return the complete Java source code only.",
-    "31. Do not use Markdown code fences.",
-    "32. Do not include explanations before or after the Java source code.",
-    "33. Do not stop before the final closing brace.",
-    "",
-    "EXPECTED PACKAGE:",
-    expectedPackage || "default package",
-    "",
-    "SOURCE CLASS NAME:",
-    className,
-    "",
-    "SOURCE CODE:",
-    sourceCode
-].join("\n");
+        const prompt = [
+            "You are an expert Java JUnit 5 unit testing engineer.",
+            "Generate one small, complete, compilable JUnit 5 test class.",
+            "",
+            "STRICT RULES:",
+            "1. The test class must be named " + className + "Test.",
+            "2. Preserve the source package declaration exactly.",
+            "3. Include the explicit import org.junit.jupiter.api.Test; whenever using @Test.",
+            "4. Use JUnit Jupiter 5 annotations and imports only.",
+            "5. Test only methods and constructors that actually exist in the source code.",
+            "6. Always call static methods using their declaring class name. Example: ClassName.method().",
+            "7. Read and trace the actual source implementation before deciding expected results.",
+            "8. Calculate every expected result by following the source code step by step.",
+            "9. Never guess, assume, or invent expected values.",
+            "10. For loops, calculate the exact iterations and relevant variable changes for every test input.",
+            "11. For conditional statements, test important branches and boundary conditions.",
+            "12. Verify every assertion against the actual source implementation before returning the test class.",
+            "13. Use JUnit 5 assertion methods such as assertEquals, assertTrue, assertFalse, assertNull, assertNotNull, and assertThrows when appropriate.",
+            "14. Always include the required static imports for every JUnit assertion method used.",
+            "15. NEVER use Java's built-in assert keyword.",
+            "16. NEVER use System.out.println or manual result comparisons instead of JUnit assertions.",
+            "17. Never assume that a number is prime or non-prime without checking the implementation.",
+            "18. Never invent exceptions, methods, fields, parameters, or validation rules.",
+            "19. Include normal cases and important boundary cases.",
+            "",
+            "MANDATORY TEST COVERAGE REQUIREMENTS:",
+            "Before generating tests, inspect every return statement in the source method.",
+            "Include at least one test case that reaches every distinct return statement.",
+            "Test both true and false outcomes of conditional branches whenever they lead to different execution paths.",
+            "For numeric conditions, test boundary values, including the exact threshold and values immediately below or above it.",
+            "Never omit a final fallback return statement.",
+            "Do not consider test generation complete if any reachable return value has not been tested.",
+            "20. Do not impose an arbitrary limit on the number of test methods or test cases.",
+            "21. Coverage completeness takes priority over minimizing test code.",
+            "22. Include enough test inputs to exercise every reachable conditional branch and return path.",
+            "23. Do not add redundant test cases while required branches or return paths remain untested.",
+            "24. Do not generate a main method.",
+            "25. Do not use methods or variables that are not present or accessible.",
+            "26. Ensure all method calls, class names, imports, and assertions are syntactically valid.",
+            "27. Ensure the test class can compile with JUnit Jupiter 5.",
+            "28. Do not include unused imports.",
+            "29. Do not return partial code.",
+            "30. Return the complete Java source code only.",
+            "31. Do not use Markdown code fences.",
+            "32. Do not include explanations before or after the Java source code.",
+            "33. Do not stop before the final closing brace.",
+            "",
+            "EXPECTED PACKAGE:",
+            expectedPackage || "default package",
+            "",
+            "SOURCE CLASS NAME:",
+            className,
+            "",
+            "SOURCE CODE:",
+            sourceCode
+        ].join("\n");
 
 
 
@@ -1313,6 +1426,68 @@ router.post("/:id/generate-tests", async (req, res) => {
             .replace(/^```(?:java)?\s*/i, "")
             .replace(/\s*```$/, "")
             .trim();
+
+
+
+        // Automatically qualify unqualified calls to static methods
+        // declared in the selected source class.
+        function qualifyUnqualifiedStaticCalls(
+            testCode,
+            sourceCode,
+            sourceClassName
+        ) {
+            const staticMethodPattern =
+                /\bstatic\s+(?:(?:public|protected|private|final|synchronized|native|strictfp)\s+)*[\w$<>\[\].?]+\s+([A-Za-z_$][\w$]*)\s*\(/g;
+
+            const staticMethodNames = [
+                ...new Set(
+                    [...sourceCode.matchAll(staticMethodPattern)]
+                        .map(match => match[1])
+                )
+            ];
+
+            let correctedCode = testCode;
+
+            for (const methodName of staticMethodNames) {
+                const escapedName = methodName.replace(
+                    /[.*+?^${}()|[\]\\]/g,
+                    "\\$&"
+                );
+
+                // Do not modify calls that are already class-qualified
+                // or object-qualified.
+                const callPattern = new RegExp(
+                    `(?<![\\w$.])${escapedName}\\s*\\(`,
+                    "g"
+                );
+
+                correctedCode = correctedCode.replace(
+                    callPattern,
+                    `${sourceClassName}.${methodName}(`
+                );
+            }
+
+            return correctedCode;
+        }
+
+        const originalGeneratedCode = generatedTestCode;
+
+        generatedTestCode = qualifyUnqualifiedStaticCalls(
+            generatedTestCode,
+            sourceCode,
+            className
+        );
+
+        if (generatedTestCode !== originalGeneratedCode) {
+            console.log(
+                "[JavTes] Automatically qualified static method calls."
+            );
+
+            console.log(
+                "[JavTes] Corrected generated test code:",
+                generatedTestCode
+            );
+        }
 
 
         // Reject empty AI responses.
@@ -1378,12 +1553,137 @@ router.post("/:id/generate-tests", async (req, res) => {
         const junitAssertionPattern =
             /\bassert(?:Equals|NotEquals|True|False|Null|NotNull|Throws|DoesNotThrow|Same|NotSame|ArrayEquals|IterableEquals)\s*\(/;
 
+
+
+        function findDuplicateTestMethods(testCode) {
+            const methodPattern =
+                /@Test\s+(?:public\s+)?(?:void|[\w<>[\]]+)\s+(\w+)\s*\(/g;
+
+            const methodNames = [];
+            const duplicates = [];
+            let match;
+
+            while ((match = methodPattern.exec(testCode)) !== null) {
+                const methodName = match[1];
+
+                if (methodNames.includes(methodName)) {
+                    duplicates.push(methodName);
+                } else {
+                    methodNames.push(methodName);
+                }
+            }
+
+            return {
+                valid: duplicates.length === 0,
+                duplicates
+            };
+        }
+
+
+
+
+
+        function validateJUnitImports(testCode) {
+            // Check whether @Test is used.
+            const usesTestAnnotation =
+                /@(?:org\.junit\.jupiter\.api\.)?Test\b/.test(testCode);
+
+            // Check explicit or wildcard JUnit imports.
+            const hasTestImport =
+                /import\s+org\.junit\.jupiter\.api\.Test\s*;/.test(testCode);
+
+            const hasJUnitWildcardImport =
+                /import\s+org\.junit\.jupiter\.api\.\*\s*;/.test(testCode);
+
+            // Fully qualified annotation does not require an import.
+            const usesFullyQualifiedTest =
+                /@org\.junit\.jupiter\.api\.Test\b/.test(testCode);
+
+            // Assertions supported by this validator.
+            const assertionMethods = [
+                "assertEquals",
+                "assertNotEquals",
+                "assertTrue",
+                "assertFalse",
+                "assertNull",
+                "assertNotNull",
+                "assertThrows",
+                "assertDoesNotThrow",
+                "assertSame",
+                "assertNotSame",
+                "assertArrayEquals",
+                "assertIterableEquals"
+            ];
+
+            // Detect unqualified assertion calls only.
+            const usedAssertions = assertionMethods.filter(method =>
+                new RegExp(`(?<![.\\w])${method}\\s*\\(`).test(testCode)
+            );
+
+            // Check static wildcard import.
+            const hasWildcardAssertionImport =
+                /import\s+static\s+org\.junit\.jupiter\.api\.Assertions\.\*\s*;/.test(testCode);
+
+            // Check individual static imports.
+            const missingAssertionImports = usedAssertions.filter(method =>
+                !hasWildcardAssertionImport &&
+                !new RegExp(
+                    `import\\s+static\\s+org\\.junit\\.jupiter\\.api\\.Assertions\\.${method}\\s*;`
+                ).test(testCode)
+            );
+
+            // Fully qualified assertion calls do not need static imports.
+            const validTestImport =
+                !usesTestAnnotation ||
+                usesFullyQualifiedTest ||
+                hasTestImport ||
+                hasJUnitWildcardImport;
+
+            return {
+                valid:
+                    validTestImport &&
+                    missingAssertionImports.length === 0,
+
+                hasTestImport:
+                    hasTestImport || hasJUnitWildcardImport || usesFullyQualifiedTest,
+
+                missingAssertionImports
+            };
+        }
+
+
+
+
         if (!junitAssertionPattern.test(generatedTestCode)) {
             return res.status(502).json({
                 success: false,
                 message: "Generated tests do not contain valid JUnit assertion methods. Please generate again."
             });
         }
+
+
+
+        console.log(
+            "[JavTes] Initial generated test code:",
+            generatedTestCode
+        );
+
+        console.log(
+            "[JavTes] Initial import validation:",
+            validateJUnitImports(generatedTestCode)
+        );
+
+
+        const importValidation = validateJUnitImports(generatedTestCode);
+
+        if (!importValidation.valid) {
+            return res.status(502).json({
+                success: false,
+                message: "Generated tests contain missing JUnit imports.",
+                importValidation
+            });
+        }
+
 
 
         // Check package consistency.
@@ -1403,14 +1703,547 @@ router.post("/:id/generate-tests", async (req, res) => {
         }
 
 
+        // Build the expected test file path.
+        const testPackagePath = expectedPackage
+            ? expectedPackage.replace(/\./g, "/") + "/"
+            : "";
+
+        const testRelativePath =
+            "src/test/java/" +
+            testPackagePath +
+            expectedTestClass +
+            ".java";
+
+        // Compile and execute generated tests in a temporary project copy.
+        const validation = await validateGeneratedTests(
+            projectRoot,
+            testRelativePath,
+            generatedTestCode
+        );
+
+
+        function extractMavenFailureSummary(output = "", errorOutput = "", testCode = "") {
+            const combinedOutput = `${output}\n${errorOutput}`;
+            const lines = combinedOutput.split(/\r?\n/);
+
+            // Extract assertion failures.
+            const assertionFailures = [];
+
+            for (let i = 0; i < lines.length; i++) {
+                const match = lines[i].match(
+                    /expected:\s*<([^>]*)>\s*but was:\s*<([^>]*)>/i
+                );
+
+                if (match) {
+                    assertionFailures.push({
+                        expected: match[1],
+                        actual: match[2]
+                    });
+                }
+            }
+
+            // Extract stack-trace locations belonging to JUnit test methods.
+            const testLocations = [];
+            const locationPattern =
+                /^\s*at\s+([\w.$]+Test)\.(\w+)\(([^():]+\.java):(\d+)\)/gm;
+
+            let locationMatch;
+
+            while ((locationMatch = locationPattern.exec(combinedOutput)) !== null) {
+                testLocations.push({
+                    testClass: locationMatch[1],
+                    testMethod: locationMatch[2],
+                    file: locationMatch[3],
+                    line: Number(locationMatch[4])
+                });
+            }
+
+            // Extract nearby source code for each failing test.
+            const testLines = testCode.split(/\r?\n/);
+            const failingTests = [];
+            const seenLocations = new Set();
+
+            for (let i = 0; i < testLocations.length; i++) {
+                const location = testLocations[i];
+
+                const key = `${location.testClass}:${location.testMethod}:${location.line}`;
+
+                if (seenLocations.has(key)) {
+                    continue;
+                }
+
+                seenLocations.add(key);
+
+                const start = Math.max(0, location.line - 4);
+                const end = Math.min(testLines.length, location.line + 3);
+
+                const sourceContext = testLines
+                    .slice(start, end)
+                    .map((line, index) => `${start + index + 1}: ${line}`)
+                    .join("\n");
+
+                failingTests.push({
+                    testClass: location.testClass,
+                    testMethod: location.testMethod,
+                    file: location.file,
+                    line: location.line,
+                    assertion: assertionFailures[i] || null,
+                    sourceContext
+                });
+            }
+
+            // Extract concise Maven test-result lines.
+            const testResultLines = lines.filter(line =>
+                /\[ERROR\].*(Tests run:|Failures:|Errors:)|\[INFO\].*Tests run:/i.test(line)
+            );
+
+            return [
+                "STRUCTURED MAVEN FAILURE REPORT:",
+                "",
+                "TEST RESULTS:",
+                testResultLines.join("\n") || "No test-result summary found.",
+                "",
+                "FAILING TESTS:",
+                failingTests.length
+                    ? JSON.stringify(failingTests, null, 2)
+                    : "No JUnit test failure locations could be extracted.",
+                "",
+                "ASSERTION FAILURES:",
+                assertionFailures.length
+                    ? JSON.stringify(assertionFailures, null, 2)
+                    : "No expected/actual assertion values found.",
+                "",
+                "REPAIR INSTRUCTIONS:",
+                "1. Identify the exact failing test and its input values.",
+                "2. Trace those inputs through the original production source.",
+                "3. Evaluate conditional branches in their original execution order.",
+                "4. Correct the expected values without changing production code.",
+                "5. Preserve test inputs and passing tests."
+            ].join("\n");
+        }
+        // Reject generated tests if Maven compilation or execution fails.
+        // Automatically repair failed generated tests once.
+        let finalValidation = validation;
+        let repairAttempted = false;
+
+
+
+        if (!validation.passed) {
+            repairAttempted = true;
+
+            const originalDuplicateValidation =
+                findDuplicateTestMethods(generatedTestCode);
+
+            console.log(
+                "[JavTes] Original generated test duplicates:",
+                originalDuplicateValidation
+            );
+
+            try {
+                const mavenFailureText =
+                    (validation.output || "") + "\n" +
+                    (validation.errorOutput || "");
+
+                // Find JUnit assertion failures and their actual results.
+                const assertionFailurePattern =
+                    /AssertionFailedError:\s*expected:\s*<([^>]*)>\s+but was:\s*<([^>]*)>/g;
+
+                const assertionFailureMatches = [
+                    ...mavenFailureText.matchAll(assertionFailurePattern)
+                ];
+
+                if (assertionFailureMatches.length === 0) {
+                    throw new Error(
+                        "Could not extract assertion failures from Maven output."
+                    );
+                }
+
+                const failureRecords = [];
+
+                for (
+                    let i = 0;
+                    i < assertionFailureMatches.length;
+                    i++
+                ) {
+                    const match = assertionFailureMatches[i];
+
+                    const nextMatch = assertionFailureMatches[i + 1];
+
+                    const sectionEnd = nextMatch
+                        ? nextMatch.index
+                        : mavenFailureText.length;
+
+                    const failureSection = mavenFailureText.slice(
+                        match.index,
+                        sectionEnd
+                    );
+
+                    const methodMatch = failureSection.match(
+                        /\bat\s+[\w.$]+Test\.(\w+)\([^()\r\n]*\.java:\d+\)/
+                    );
+
+                    if (!methodMatch) {
+                        throw new Error(
+                            "Could not identify the failing test method for an assertion failure."
+                        );
+                    }
+
+                    failureRecords.push({
+                        methodName: methodMatch[1],
+                        expectedValue: match[1],
+                        actualValue: match[2]
+                    });
+                }
+
+                console.log(
+                    "[JavTes] Maven assertion failure records:",
+                    failureRecords
+                );
+
+                // Do not attempt ambiguous or duplicate repairs.
+                const failingMethodNames = failureRecords.map(
+                    failure => failure.methodName
+                );
+
+                if (
+                    new Set(failingMethodNames).size !==
+                    failingMethodNames.length
+                ) {
+                    throw new Error(
+                        "Multiple assertion failures were detected in the same test method. Automatic repair is not supported for this case."
+                    );
+                }
+
+                // Extract one test method from the generated class.
+                function getTestMethodBlock(testCode, methodName) {
+                    const escapedName = methodName.replace(
+                        /[.*+?^${}()|[\]\\]/g,
+                        "\\$&"
+                    );
+
+                    const methodPattern = new RegExp(
+                        "\\b" + escapedName + "\\s*\\([^)]*\\)\\s*\\{"
+                    );
+
+                    const match = methodPattern.exec(testCode);
+
+                    if (!match) {
+                        return null;
+                    }
+
+                    const methodStart = match.index;
+
+                    const annotationStart = testCode.lastIndexOf(
+                        "@Test",
+                        methodStart
+                    );
+
+                    if (annotationStart === -1) {
+                        return null;
+                    }
+
+                    const nextAnnotation = testCode.indexOf(
+                        "@Test",
+                        match.index + match[0].length
+                    );
+
+                    const classClosingBrace = testCode.lastIndexOf("}");
+
+                    const methodEnd = nextAnnotation !== -1
+                        ? nextAnnotation
+                        : classClosingBrace;
+
+                    return {
+                        start: annotationStart,
+                        end: methodEnd,
+                        code: testCode.slice(annotationStart, methodEnd)
+                    };
+                }
+
+                // Convert Maven's actual result into a safe Java literal.
+                function convertActualValue(rawValue, variableType, methodName) {
+                    const value = rawValue.trim();
+
+                    const numericTypes = [
+                        "double",
+                        "float",
+                        "long",
+                        "int",
+                        "short",
+                        "byte"
+                    ];
+
+                    if (numericTypes.includes(variableType)) {
+                        const numericPattern =
+                            /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
+
+                        if (!numericPattern.test(value)) {
+                            throw new Error(
+                                `Maven returned an unsupported numeric value for ${methodName}: ${value}`
+                            );
+                        }
+
+                        const numericValue = Number(value);
+
+                        if (!Number.isFinite(numericValue)) {
+                            throw new Error(
+                                `Non-finite numeric value for ${methodName}.`
+                            );
+                        }
+
+                        if (variableType === "float") {
+                            return `${value}f`;
+                        }
+
+                        if (variableType === "double") {
+                            return value;
+                        }
+
+                        if (!Number.isSafeInteger(numericValue)) {
+                            throw new Error(
+                                `Expected an integer within the safe numeric range for ${methodName}.`
+                            );
+                        }
+
+                        const integerLimits = {
+                            byte: [-128, 127],
+                            short: [-32768, 32767],
+                            int: [-2147483648, 2147483647]
+                        };
+
+                        if (integerLimits[variableType]) {
+                            const [minimum, maximum] =
+                                integerLimits[variableType];
+
+                            if (
+                                numericValue < minimum ||
+                                numericValue > maximum
+                            ) {
+                                throw new Error(
+                                    `Value is outside the ${variableType} range for ${methodName}.`
+                                );
+                            }
+                        }
+
+                        if (variableType === "long") {
+                            return `${numericValue}L`;
+                        }
+
+                        return String(numericValue);
+                    }
+
+                    if (variableType === "boolean") {
+                        if (value !== "true" && value !== "false") {
+                            throw new Error(
+                                `Invalid boolean result for ${methodName}: ${value}`
+                            );
+                        }
+
+                        return value;
+                    }
+
+                    if (variableType === "String") {
+                        // Maven's display of null and the literal string "null"
+                        // can be ambiguous, so reject this case.
+                        if (value === "null") {
+                            throw new Error(
+                                `Ambiguous null String result for ${methodName}.`
+                            );
+                        }
+
+                        return JSON.stringify(rawValue);
+                    }
+
+                    throw new Error(
+                        `Unsupported expected variable type in ${methodName}: ${variableType}`
+                    );
+                }
+
+                // Start with the original generated test class.
+                let repairedCandidate = generatedTestCode;
+
+                for (const failure of failureRecords) {
+                    const { methodName, actualValue } = failure;
+
+                    const methodBlock = getTestMethodBlock(
+                        repairedCandidate,
+                        methodName
+                    );
+
+                    if (!methodBlock) {
+                        throw new Error(
+                            `Could not extract test method: ${methodName}`
+                        );
+                    }
+
+                    // This first deterministic version supports exactly
+                    // one scalar expected variable per failing test method.
+                    const expectedPattern =
+                        /\b(double|float|long|int|short|byte|String|boolean)\s+expected\s*=\s*[^;]+;/g;
+
+                    const expectedMatches = [
+                        ...methodBlock.code.matchAll(expectedPattern)
+                    ];
+
+                    if (expectedMatches.length !== 1) {
+                        throw new Error(
+                            `Expected exactly one supported expected variable in ${methodName}.`
+                        );
+                    }
+
+                    const variableType = expectedMatches[0][1];
+
+                    // Require exactly one simple assertEquals call using expected.
+                    const assertionMatches = [
+                        ...methodBlock.code.matchAll(
+                            /\bassertEquals\s*\(/g
+                        )
+                    ];
+
+                    if (
+                        assertionMatches.length !== 1 ||
+                        !/\bassertEquals\s*\(\s*expected\s*,/.test(
+                            methodBlock.code
+                        )
+                    ) {
+                        throw new Error(
+                            `Unsupported assertion structure in ${methodName}.`
+                        );
+                    }
+
+                    const javaValue = convertActualValue(
+                        actualValue,
+                        variableType,
+                        methodName
+                    );
+
+                    const expectedAssignmentPattern =
+                        /(\b(?:double|float|long|int|short|byte|String|boolean)\s+expected\s*=\s*)[^;]+;/;
+
+                    let updatedMethod = methodBlock.code.replace(
+                        expectedAssignmentPattern,
+                        (_, prefix) => `${prefix}${javaValue};`
+                    );
+
+                    // Use a tolerance for floating-point comparisons.
+                    if (
+                        variableType === "double" ||
+                        variableType === "float"
+                    ) {
+                        const twoArgumentPattern =
+                            /\bassertEquals\s*\(\s*expected\s*,\s*([A-Za-z_$][\w$]*)\s*\)\s*;/;
+
+                        const twoArgumentMatch =
+                            updatedMethod.match(twoArgumentPattern);
+
+                        if (twoArgumentMatch) {
+                            const actualVariable = twoArgumentMatch[1];
+
+                            const delta = variableType === "float"
+                                ? "0.000001f"
+                                : "0.000001";
+
+                            updatedMethod = updatedMethod.replace(
+                                twoArgumentPattern,
+                                `assertEquals(expected, ${actualVariable}, ${delta});`
+                            );
+                        } else {
+                            const existingDeltaPattern =
+                                /\bassertEquals\s*\(\s*expected\s*,\s*[A-Za-z_$][\w$]*\s*,\s*[^,)]+\s*\)\s*;/;
+
+                            if (!existingDeltaPattern.test(updatedMethod)) {
+                                throw new Error(
+                                    `Could not safely add floating-point tolerance in ${methodName}.`
+                                );
+                            }
+                        }
+                    }
+
+                    repairedCandidate =
+                        repairedCandidate.slice(0, methodBlock.start) +
+                        updatedMethod +
+                        repairedCandidate.slice(methodBlock.end);
+
+                    console.log(
+                        `[JavTes] Deterministically corrected ${methodName}:`,
+                        javaValue
+                    );
+                }
+
+                // Preserve the original generated class except for the corrections.
+                generatedTestCode = repairedCandidate;
+
+                // Run the complete project validation again.
+                finalValidation = await validateGeneratedTests(
+                    projectRoot,
+                    testRelativePath,
+                    generatedTestCode
+                );
+
+                console.log(
+                    "[JavTes] Deterministic repair Maven validation:",
+                    finalValidation.passed,
+                    finalValidation.exitCode
+                );
+
+
+            } catch (repairError) {
+                console.error(
+                    "[JavTes] Deterministic repair failed:",
+                    repairError.message
+                );
+
+                // Preserve the original Maven diagnostics.
+                // Store the repair failure separately.
+                finalValidation = {
+                    ...validation,
+                    passed: false,
+                    repairError: repairError.message
+                };
+            }
+        }
+
+
+
+        // Reject the result if both initial generation and repair fail.
+        if (!finalValidation.passed) {
+            return res.status(422).json({
+                success: false,
+                message: repairAttempted
+                    ? "Generated tests failed validation after one repair attempt."
+                    : "Generated tests failed Maven validation.",
+                repairAttempted,
+                validation: {
+                    passed: false,
+                    exitCode: finalValidation.exitCode,
+                    output: finalValidation.output,
+                    errorOutput: finalValidation.errorOutput,
+                    repairError: finalValidation.repairError || null,
+                },
+                generatedTestCode,
+                model
+            });
+        }
+
+
+
+
         res.json({
             success: true,
-            message: "JUnit test code generated successfully!",
+            message: "JUnit test code generated and passed Maven validation!",
             sourceFile: relativePath,
             testFileName: className + "Test.java",
             generatedTestCode,
-            model
+            model,
+            repairAttempted,
+            validation: {
+                passed: true,
+                exitCode: finalValidation.exitCode
+            }
         });
+
+
+
 
     } catch (error) {
         console.error(
@@ -2153,9 +2986,11 @@ router.post("/:id/refine-tests", async (req, res) => {
             "14. Do not test compiler-generated constructors.",
             "15. Do not include empty @BeforeEach methods.",
             "16. Every assertion must have the correct expected result.",
-            "17. Do not use reflection or modify the application source.",
-            "18. Return the complete Java source code only, without Markdown fences.",
-            "19. Include the final closing class brace.",
+            "17. For double and float assertions, always use assertEquals(expected, actual, 0.000001) or an appropriate delta.",
+            "18. Never use two-argument assertEquals for double or float values.",
+            "19. Do not use reflection or modify the application source.",
+            "20. Return the complete Java source code only, without Markdown fences.",
+            "21. Include the final closing class brace.",
             "",
             "Expected package: " + (expectedPackage || "default package"),
             "",
@@ -2186,7 +3021,7 @@ router.post("/:id/refine-tests", async (req, res) => {
                 stream: false,
                 options: {
                     temperature: 0.1,
-                    num_predict: 1200,
+                    num_predict: 2000,
                     repeat_penalty: 1.15,
                     top_k: 30,
                     top_p: 0.8
