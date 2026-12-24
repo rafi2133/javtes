@@ -481,7 +481,6 @@ setGeneratedTest(null);
 
     return (
         <section className="explorer-container">
-
             {/* Explorer header */}
             <header className="explorer-header">
                 <div>

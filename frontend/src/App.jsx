@@ -1,4 +1,4 @@
-
+import { RiJavaFill } from "react-icons/ri";
 import { useEffect, useState } from "react";
 import {
     getProjects,
@@ -129,8 +129,20 @@ function App() {
         <div className="app">
 
             <header className="header">
-                <h1>JavTes</h1>
-                <span>AI-Assisted Java Testing Platform</span>
+
+
+                <div className="flex items-center">
+                    <p className="text-3xl"><RiJavaFill /></p>
+                    <h1>  JavTes</h1>
+
+                </div>
+                <div className="aura text-[#b925cc] bg-[#152427]">
+                    <div className="card  text-base-content">
+                        <div className="card-body">
+                            <p>AI-Assisted Java Testing Platform</p>
+                        </div>
+                    </div>
+                </div>
             </header>
 
             <main className="container">
@@ -301,12 +313,12 @@ function App() {
                     )}
 
                 </section>
-{selectedProject && (
-    <ProjectExplorer
-        project={selectedProject}
-        onClose={() => setSelectedProject(null)}
-    />
-)}
+                {selectedProject && (
+                    <ProjectExplorer
+                        project={selectedProject}
+                        onClose={() => setSelectedProject(null)}
+                    />
+                )}
             </main>
         </div>
     );
