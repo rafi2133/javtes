@@ -480,7 +480,7 @@ setGeneratedTest(null);
     );
 
     return (
-        <section className="explorer-container">
+        <section className="explorer-container ">
             {/* Explorer header */}
             <header className="explorer-header">
                 <div>
@@ -493,7 +493,7 @@ setGeneratedTest(null);
 
                 <button
                     type="button"
-                    className="close-explorer"
+                    className="close-explorer btn"
                     onClick={onClose}
                 >
                     Close Explorer
@@ -502,13 +502,13 @@ setGeneratedTest(null);
 
             {/* Error message */}
             {error && (
-                <div className="explorer-error">
+                <div className="explorer-error ">
                     {error}
                 </div>
             )}
 
             {loading ? (
-                <div className="explorer-loading">
+                <div className="explorer-loading ">
                     Loading Java project files...
                 </div>
             ) : (

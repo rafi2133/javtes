@@ -1,42 +1,97 @@
-import { RiJavaFill } from "react-icons/ri";
+
 import { useEffect, useState } from "react";
+import {
+    BrowserRouter,
+    Routes,
+    Route,
+    useNavigate,
+    useLocation,
+    useParams
+} from "react-router-dom";
+
+import Landing from "./pages/Landing";
+import Dashboard from "./pages/Dashboard";
+import Projects from "./pages/Projects";
+import ProjectDetails from "./pages/ProjectDetails";
+import Settings from "./pages/Settings";
+
+import MainLayout from "./components/layout/MainLayout";
+
 import {
     getProjects,
     createProject,
     importProject
 } from "./services/projectService";
 
-import "./App.css";
-import ProjectExplorer from "./components/ProjectExplorer";
+const pageTitles = {
+    dashboard: {
+        title: "Dashboard",
+        subtitle: "Overview of your Java testing workspace."
+    },
+    projects: {
+        title: "Projects",
+        subtitle: "Create, import, and manage Java projects."
+    },
+    testing: {
+        title: "Testing Results",
+        subtitle: "Review your Java testing activity."
+    },
+    settings: {
+        title: "Settings",
+        subtitle: "JavTes application configuration."
+    }
+};
 
-function App() {
+function ProjectDetailsRoute({ projects, loading, renderLayout }) {
+    const { id } = useParams();
+    const navigate = useNavigate();
 
-    const [selectedProject, setSelectedProject] = useState(null);
+    const project = projects.find(
+        item => String(item._id || item.id) === id
+    );
+
+    if (loading) {
+        return renderLayout(
+            "projects",
+            <p>Loading project...</p>
+        );
+    }
+
+    if (!project) {
+        return renderLayout(
+            "projects",
+            <div className="alert alert-warning">
+                Project not found.
+            </div>
+        );
+    }
+
+    return renderLayout(
+        "projects",
+        <ProjectDetails
+            project={project}
+            onClose={() => navigate("/projects")}
+        />,
+        project
+    );
+}
+
+function AppContent() {
+    const navigate = useNavigate();
+    const location = useLocation();
+
     const [projects, setProjects] = useState([]);
-
-    const [name, setName] = useState("");
-    const [description, setDescription] = useState("");
-
-    const [zipFile, setZipFile] = useState(null);
-    const [importName, setImportName] = useState("");
-    const [importDescription, setImportDescription] = useState("");
-
     const [loading, setLoading] = useState(true);
-    const [submitting, setSubmitting] = useState(false);
-    const [importing, setImporting] = useState(false);
-
     const [error, setError] = useState("");
     const [success, setSuccess] = useState("");
 
-    // Load projects
     const loadProjects = async () => {
         try {
             setLoading(true);
             setError("");
 
             const data = await getProjects();
-            setProjects(data.projects);
-
+            setProjects(data.projects || []);
         } catch (err) {
             setError(
                 err.response?.data?.message ||
@@ -51,276 +106,216 @@ function App() {
         loadProjects();
     }, []);
 
-    // Create a project manually
-    const handleSubmit = async (e) => {
-        e.preventDefault();
+    const handleNavigate = (page) => {
+        const routes = {
+            landing: "/",
+            dashboard: "/dashboard",
+            projects: "/projects",
+            testing: "/testing",
+            settings: "/settings"
+        };
 
+        navigate(routes[page] || "/dashboard");
+        setError("");
+        setSuccess("");
+    };
+
+    const handleCreateProject = async (projectData) => {
         try {
-            setSubmitting(true);
             setError("");
             setSuccess("");
 
-            await createProject({
-                name,
-                description
-            });
-
-            setName("");
-            setDescription("");
+            await createProject(projectData);
 
             setSuccess("Project created successfully!");
-
             await loadProjects();
 
+            return true;
         } catch (err) {
             setError(
                 err.response?.data?.message ||
                 "Unable to create project."
             );
-        } finally {
-            setSubmitting(false);
+
+            return false;
         }
     };
 
-    // Import Maven project from ZIP
-    const handleImport = async (e) => {
-        e.preventDefault();
-
-        if (!zipFile) {
-            setError("Please select a ZIP file.");
-            return;
-        }
-
-        const formData = new FormData();
-
-        formData.append("projectZip", zipFile);
-        formData.append("name", importName);
-        formData.append("description", importDescription);
-
+    const handleImportProject = async (formData) => {
         try {
-            setImporting(true);
             setError("");
             setSuccess("");
 
             const result = await importProject(formData);
 
-            setSuccess(result.message);
-
-            setZipFile(null);
-            setImportName("");
-            setImportDescription("");
-
-            // Reset the file input
-            e.target.reset();
+            setSuccess(
+                result.message || "Project imported successfully!"
+            );
 
             await loadProjects();
 
+            return true;
         } catch (err) {
             setError(
                 err.response?.data?.message ||
                 "Project import failed."
             );
-        } finally {
-            setImporting(false);
+
+            return false;
+        }
+    };
+
+    const currentPath = location.pathname;
+
+    const activePage =
+        currentPath.startsWith("/projects/")
+            ? "projects"
+            : currentPath.split("/")[1] || "landing";
+
+    const renderLayout = (page, content, project = null) => {
+        const pageInfo = pageTitles[page] || pageTitles.dashboard;
+
+        return (
+            <MainLayout
+                activePage={page}
+                onNavigate={handleNavigate}
+                title={project ? project.name : pageInfo.title}
+                subtitle={
+                    project
+                        ? "Explore source files and generate Java tests."
+                        : pageInfo.subtitle
+                }
+            >
+                {error && (
+                    <div className="alert alert-error mb-5">
+                        <span>{error}</span>
+                        <button
+                            type="button"
+                            className="btn btn-sm btn-ghost"
+                            onClick={() => setError("")}
+                        >
+                            Dismiss
+                        </button>
+                    </div>
+                )}
+
+                {success && (
+                    <div className="alert alert-success mb-5">
+                        <span>{success}</span>
+                        <button
+                            type="button"
+                            className="btn btn-sm btn-ghost"
+                            onClick={() => setSuccess("")}
+                        >
+                            Dismiss
+                        </button>
+                    </div>
+                )}
+
+                {content}
+            </MainLayout>
+        );
+    };
+
+    const openProject = (project) => {
+        const id = project._id || project.id;
+
+        if (id) {
+            navigate(`/projects/${id}`);
         }
     };
 
     return (
-        <div className="app">
+        <Routes>
+            <Route
+                path="/"
+                element={
+                    <Landing
+                        onGetStarted={() => navigate("/dashboard")}
+                    />
+                }
+            />
 
-            <header className="header">
-
-
-                <div className="flex items-center">
-                    <p className="text-3xl"><RiJavaFill /></p>
-                    <h1>  JavTes</h1>
-
-                </div>
-                <div className="aura text-[#b925cc] bg-[#152427]">
-                    <div className="card  text-base-content">
-                        <div className="card-body">
-                            <p>AI-Assisted Java Testing Platform</p>
-                        </div>
-                    </div>
-                </div>
-            </header>
-
-            <main className="container">
-
-                <section className="welcome">
-                    <h2>Project Dashboard</h2>
-                    <p>
-                        Manage your Java projects and
-                        prepare them for AI-powered testing.
-                    </p>
-                </section>
-
-                {/* Create project manually */}
-                <section className="form-card">
-                    <h3>Create New Project</h3>
-
-                    <form onSubmit={handleSubmit}>
-                        <input
-                            type="text"
-                            placeholder="Project name"
-                            value={name}
-                            onChange={(e) => setName(e.target.value)}
-                            required
-                        />
-
-                        <textarea
-                            placeholder="Project description"
-                            value={description}
-                            onChange={(e) =>
-                                setDescription(e.target.value)
-                            }
-                        />
-
-                        <button type="submit" disabled={submitting}>
-                            {submitting
-                                ? "Creating..."
-                                : "Create Project"}
-                        </button>
-                    </form>
-                </section>
-
-                {/* Import Java project */}
-                <section className="import-card">
-                    <h3>Import Java Maven Project</h3>
-
-                    <p>
-                        Upload an existing Java Maven project
-                        as a ZIP archive.
-                    </p>
-
-                    <form onSubmit={handleImport}>
-
-                        <label>Project ZIP file</label>
-
-                        <input
-                            className="file-input"
-                            type="file"
-                            accept=".zip,application/zip"
-                            onChange={(e) =>
-                                setZipFile(e.target.files[0] || null)
-                            }
-                            required
-                        />
-
-                        <input
-                            type="text"
-                            placeholder="Project name"
-                            value={importName}
-                            onChange={(e) =>
-                                setImportName(e.target.value)
-                            }
-                            required
-                        />
-
-                        <textarea
-                            placeholder="Project description"
-                            value={importDescription}
-                            onChange={(e) =>
-                                setImportDescription(e.target.value)
-                            }
-                        />
-
-                        <button
-                            className="import-button"
-                            type="submit"
-                            disabled={importing}
-                        >
-                            {importing
-                                ? "Importing Project..."
-                                : "Import Java Project"}
-                        </button>
-
-                    </form>
-
-                    <small>
-                        ZIP only · Maximum upload size: 20 MB
-                    </small>
-                </section>
-
-                {/* Notifications */}
-                {error && (
-                    <p className="error">{error}</p>
-                )}
-
-                {success && (
-                    <p className="success-message">{success}</p>
-                )}
-
-                {/* Project list */}
-                <section className="projects-section">
-
-                    <div className="section-heading">
-                        <h3>Your Projects</h3>
-                        <span>{projects.length} Projects</span>
-                    </div>
-
-                    {loading ? (
-                        <p>Loading projects...</p>
-                    ) : projects.length === 0 ? (
-                        <p>No projects found.</p>
-                    ) : (
-                        <div className="project-grid">
-
-                            {projects.map((project) => (
-                                <article
-                                    className="project-card"
-                                    key={project._id}
-                                >
-                                    <h4>{project.name}</h4>
-
-                                    <p>
-                                        {project.description ||
-                                            "No description provided."}
-                                    </p>
-
-                                    <div className="project-meta">
-                                        <span>{project.language}</span>
-                                        <span>{project.projectType}</span>
-                                        <span className="status">
-                                            {project.status}
-                                        </span>
-                                    </div>
-
-                                    {project.sourceType === "uploaded" && (
-                                        <button
-                                            type="button"
-                                            className="open-project-button"
-                                            onClick={() => setSelectedProject(project)}
-                                        >
-                                            Open Project
-                                        </button>
-                                    )}
-
-                                    {project.sourceType === "uploaded" && (
-                                        <div className="import-info">
-                                            <span>Imported project</span>
-                                            <span>
-                                                {project.sourceFileCount}
-                                                {" "}Java files
-                                            </span>
-                                        </div>
-                                    )}
-
-                                </article>
-                            ))}
-
-                        </div>
-                    )}
-
-                </section>
-                {selectedProject && (
-                    <ProjectExplorer
-                        project={selectedProject}
-                        onClose={() => setSelectedProject(null)}
+            <Route
+                path="/dashboard"
+                element={renderLayout(
+                    "dashboard",
+                    <Dashboard
+                        projects={projects}
+                        loading={loading}
+                        onNavigate={handleNavigate}
+                        onOpenProject={openProject}
                     />
                 )}
-            </main>
-        </div>
+            />
+
+            <Route
+                path="/projects"
+                element={renderLayout(
+                    "projects",
+                    <Projects
+                        projects={projects}
+                        loading={loading}
+                        onCreateProject={handleCreateProject}
+                        onImportProject={handleImportProject}
+                        onOpenProject={openProject}
+                    />
+                )}
+            />
+
+            <Route
+                path="/projects/:id"
+                element={
+                    <ProjectDetailsRoute
+                        projects={projects}
+                        loading={loading}
+                        renderLayout={renderLayout}
+                    />
+                }
+            />
+
+            <Route
+                path="/testing"
+                element={renderLayout(
+                    "testing",
+                    <div className="card bg-base-100 shadow-sm">
+                        <div className="card-body">
+                            <h2 className="card-title text-amber-50">
+                                Testing Results
+                            </h2>
+                            <p className="text-amber-50">
+                                Testing results and coverage reports
+                                will be displayed here.
+                            </p>
+                            <p className="text-sm text-base-content/60">
+                                Open a project to generate and execute tests.
+                            </p>
+                        </div>
+                    </div>
+                )}
+            />
+
+            <Route
+                path="/settings"
+                element={renderLayout(
+                    "settings",
+                    <Settings />
+                )}
+            />
+
+            <Route
+                path="*"
+                element={<div className="p-8">Page not found.</div>}
+            />
+        </Routes>
+    );
+}
+
+function App() {
+    return (
+        <BrowserRouter>
+            <AppContent />
+        </BrowserRouter>
     );
 }
 
