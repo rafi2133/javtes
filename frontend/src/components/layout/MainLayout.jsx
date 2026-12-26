@@ -4,7 +4,7 @@ import Navbar from "./Navbar";
 
 function MainLayout({ title, subtitle, children }) {
     return (
-        <div className="flex min-h-screen bg-slate-50">
+        <div className="flex min-h-screen bg-[#1D232A] text-[#F8FAFC]">
 
             <Sidebar />
 
@@ -15,7 +15,7 @@ function MainLayout({ title, subtitle, children }) {
                     subtitle={subtitle}
                 />
 
-                <main className="flex-1 p-6 md:p-8">
+                <main className="flex-1 p-5 md:p-8">
                     {children}
                 </main>
 
