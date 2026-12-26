@@ -15,7 +15,7 @@ import axios from "axios";
 
 import Project from "../models/Project.js";
 import {
-    repairUnqualifiedNonStaticInvocations
+    repairNonStaticMethodInvocations
 } from "../utils/javaMethodInvocationRepair.js";
 
 
@@ -2121,6 +2121,7 @@ Return only the complete Java source code for ${testClassName}.
             // ----------------------------------
 
 
+
             // ==========================================
             // MAVEN VALIDATION
             // ==========================================
@@ -2133,12 +2134,60 @@ Return only the complete Java source code for ${testClassName}.
 
             let repairAttempted = false;
             let repairError = null;
+            let deterministicInvocationRepairApplied = false;
+
+            let invocationRepairDiagnostics = [
+                finalValidation.output,
+                finalValidation.errorOutput
+            ].filter(Boolean).join("\n");
 
             console.log(
                 `[JavTes] Initial Maven validation: ${finalValidation.passed ? "PASSED" : "FAILED"
                 }`
             );
 
+            // ==========================================
+            // DETERMINISTIC METHOD INVOCATION REPAIR
+            // ==========================================
+
+            if (!finalValidation.passed) {
+                const initialInvocationRepair =
+                    repairNonStaticMethodInvocations({
+                        productionSource: sourceCode,
+                        testSource: generatedTestCode,
+                        compilerOutput: invocationRepairDiagnostics,
+                        productionClassName: className,
+                        testClassName
+                    });
+
+                if (initialInvocationRepair.corrections.length > 0) {
+                    generatedTestCode = initialInvocationRepair.code;
+                    deterministicInvocationRepairApplied = true;
+
+                    for (const correction of initialInvocationRepair.corrections) {
+                        console.log(
+                            `[JavTes] Applied deterministic method invocation correction before AI repair: ${correction.methodName} (${correction.callCount} call(s)).`
+                        );
+                    }
+
+                    finalValidation = await validateGeneratedTests(
+                        projectRoot,
+                        testRelativePath,
+                        generatedTestCode
+                    );
+
+                    invocationRepairDiagnostics = [
+                        invocationRepairDiagnostics,
+                        finalValidation.output,
+                        finalValidation.errorOutput
+                    ].filter(Boolean).join("\n");
+
+                    console.log(
+                        `[JavTes] Maven validation after deterministic invocation correction: ${finalValidation.passed ? "PASSED" : "FAILED"
+                        }`
+                    );
+                }
+            }
 
             // ==========================================
             // ONE-TIME AI REPAIR
@@ -2171,11 +2220,12 @@ OUTPUT LIMIT EXCEEDED:
 ${finalValidation.outputExceeded ? "Yes" : "No"}
 `;
 
-
+                // IMPORTANT: Define repairPrompt before sending it to Ollama.
                 const repairPrompt = `
-You are an expert Java developer and JUnit 5 test engineer.
+You are an experienced Java and JUnit 5 debugging engineer.
 
-Your task is to FIX the supplied test class using the actual production source code and Maven validation errors.
+Repair the existing generated test class using the production source
+and Maven validation diagnostics.
 
 TARGET PRODUCTION CLASS:
 ${className}
@@ -2189,160 +2239,32 @@ ${packageName || "(default package)"}
 PRODUCTION SOURCE:
 ${sourceCode}
 
-CURRENT GENERATED TEST CODE:
+ORIGINAL GENERATED TEST CODE:
 ${generatedTestCode}
 
 MAVEN VALIDATION DIAGNOSTICS:
 ${validationDiagnostics}
 
-MANDATORY REPAIR INSTRUCTIONS:
+STRICT REQUIREMENTS:
 
-1. Return one complete, compilable Java JUnit 5 test class.
-
-2. Preserve the exact class name:
-   ${testClassName}
-
-3. Preserve the production package:
-   ${packageName || "(default package)"}
-
+1. Return a complete Java class named ${testClassName}.
+2. Preserve the original package declaration exactly.
+3. Use JUnit 5.
 4. Include:
    import org.junit.jupiter.api.Test;
-   import static org.junit.jupiter.api.Assertions.*;
-
-5. STATIC AND INSTANCE METHODS — MANDATORY COMPILATION FIX:
-
-   Carefully inspect the production source code and the Maven
-   validation diagnostics before modifying the test class.
-
-   For every method mentioned in a Maven compilation error:
-
-   a. Locate its actual declaration in the production source.
-   b. Determine whether it is static or non-static.
-   c. Check every occurrence of that method in the current test code.
-   d. Correct every invalid invocation.
-
-   STATIC METHODS:
-   Call static methods using the declaring class name.
-
-   NON-STATIC METHODS:
-   Call non-static methods through an existing object instance.
-   If no suitable instance exists, create one using an actual
-   accessible production constructor.
-
-   IMPORTANT COMPILER ERROR:
-
-   If Maven reports:
-   "non-static method ... cannot be referenced from a static context"
-
-   You MUST:
-   - Identify the exact method in the error.
-   - Remove the invalid class-name method invocation.
-   - Call the method through a valid object instance.
-   - Check every test method for the same mistake.
-   - Check assertThrows lambdas and other lambda expressions.
-   - Preserve the existing test scenarios and meaningful assertions.
-
-   Example:
-
-   Production declaration:
-   public double calculateFinalPrice(double price, boolean member)
-
-   Incorrect:
-   DiscountCalculator.calculateFinalPrice(price, member)
-
-   Correct:
-   calculator.calculateFinalPrice(price, member)
-
-   Do not change the production method to static.
-   Do not invent constructors or method signatures.
-   Do not return the original faulty invocation.
-
-   SPECIFIC "CANNOT FIND SYMBOL" COMPILATION ERROR:
-
-   If Maven reports:
-   "cannot find symbol: method methodName(...)"
-   "location: class ${testClassName}"
-
-   Check whether methodName is declared in the production source.
-   If it is a non-static production method, this error can mean the
-   test called it without an object receiver. Replace every unqualified
-   invocation with a call through a valid production-class instance.
-   Do not leave calls such as methodName(...) unqualified.
-
-   Inspect the production constructors before choosing the instance.
-   If the class declares no constructors, Java supplies an implicit
-   no-argument constructor unless the source or build uses constructor-
-   generating annotations. If constructors are declared, use only an
-   accessible constructor that is actually available.
-
-6. CONSTRUCTORS:
-   - Use only constructors available in the production source.
-   - Do not invent constructor parameters.
-
-7. EXPECTED VALUES:
-   - Read the actual production implementation before changing any
-     expected value.
-   - For each failed test method, match the method name and its input
-     values from the Surefire report to that test in the current code.
-   - Trace the called production method for those exact inputs,
-     following conditional order, thresholds, arithmetic order,
-     rounding, and returned values.
-   - Independently calculate the result from executable source code;
-     do not infer behavior from method names, comments, test names,
-     or assumed business rules.
-   - Maven assertion diagnostics commonly say
-     "expected: <X> but was: <Y>". X is the current test's expected
-     value and Y is the value returned during that run. Neither value
-     is automatically the correct oracle.
-   - NEVER blindly copy Y ("but was") into the expected assertion.
-     Decide the correct expected value only after tracing the
-     production implementation for the exact test inputs.
-   - Correct failed assertions while preserving their test methods,
-     inputs, scenario intent, and meaningful coverage. Retain tests
-     that already pass and do not weaken or delete assertions merely
-     to make Maven pass.
-   - Correct incorrect expected values in the original tests. Do not
-     modify production source code.
-
-8. COMPILATION:
-   - Fix every compilation error reported by Maven.
-   - Use correct method names, parameters, return types and imports.
-   - Do not use inaccessible fields or methods.
-
-9. TEST COVERAGE:
-   - Preserve meaningful existing test scenarios.
-   - Do not remove valid test methods unnecessarily.
-   - Do not create duplicate test method names.
-   - Avoid redundant tests.
-   - Cover meaningful branches and boundary conditions.
-
-10. ASSERTIONS:
-    - Use JUnit 5 assertions.
-    - Use a suitable delta for double comparisons.
-    - Use assertThrows for expected exceptions.
-    - Never use Java's built-in assert keyword.
-
-11. OUTPUT:
-    - Return the complete Java source code.
-    - Do not use Markdown code fences.
-    - Do not include explanations.
-    - Do not return partial code.
-    - Do not modify production code.
-
-FINAL CHECK BEFORE RESPONDING:
-- Is the Java class complete?
-- Are all braces closed?
-- Are all method calls valid?
-- Are static and instance calls correct?
-- For every failed assertion, did I trace the exact test inputs through
-  the production implementation and independently derive its expected
-  value instead of copying Maven's actual value?
-- Did I preserve passing tests and the failed tests' original scenarios?
-- Are JUnit imports present?
-
-Return ONLY the complete repaired Java source code.
+5. Preserve EVERY existing test method name.
+6. Preserve the purpose and meaningful assertions of existing tests.
+7. Correct errors identified by Maven diagnostics.
+8. Calculate expected values from the actual production source.
+9. Do not change test inputs just to make tests pass.
+10. Do not add copies of production methods to the test class.
+11. Instantiate the production class when calling non-static methods.
+12. Do not invent production behavior.
+13. Do not remove existing tests.
+14. Do not use Java assert statements.
+15. Return Java source code only.
+16. Do not use Markdown code fences or explanations.
 `;
-
 
                 try {
                     const repairResponse = await axios.post(
@@ -2367,12 +2289,14 @@ Return ONLY the complete repaired Java source code.
                     let repairedTestCode =
                         repairResponse.data?.response || "";
 
-                    repairedTestCode = repairedTestCode.trim();
-
                     repairedTestCode = repairedTestCode
                         .replace(/^```(?:java)?\s*/i, "")
                         .replace(/\s*```$/, "")
                         .trim();
+
+                    console.log(
+                        "[JavTes] Received AI repair response."
+                    );
 
                     if (!repairedTestCode) {
                         throw new Error(
@@ -2380,28 +2304,33 @@ Return ONLY the complete repaired Java source code.
                         );
                     }
 
-                    if (
-                        repairedTestCode.length > MAX_SOURCE_FILE_SIZE
-                    ) {
+                    if (repairedTestCode.length > MAX_SOURCE_FILE_SIZE) {
                         throw new Error(
                             "The repaired test code exceeds the 200 KB limit."
                         );
                     }
 
-                    if (
-                        !repairedTestCode.endsWith("}") ||
-                        repairResponse.data?.done_reason === "length"
-                    ) {
+                    console.log(
+                        "[JavTes] Ollama repair done_reason:",
+                        repairResponse.data?.done_reason
+                    );
+
+                    if (!repairedTestCode.endsWith("}")) {
                         throw new Error(
                             "The repaired Java code appears incomplete."
                         );
                     }
 
+                    // ======================================
+                    // DETERMINISTIC METHOD INVOCATION CHECK
+                    // ======================================
+
                     const invocationRepair =
-                        repairUnqualifiedNonStaticInvocations({
+                        repairNonStaticMethodInvocations({
                             productionSource: sourceCode,
                             testSource: repairedTestCode,
                             compilerOutput: [
+                                invocationRepairDiagnostics,
                                 finalValidation.output,
                                 finalValidation.errorOutput
                             ].filter(Boolean).join("\n"),
@@ -2411,7 +2340,7 @@ Return ONLY the complete repaired Java source code.
 
                     for (const detected of invocationRepair.detected) {
                         console.log(
-                            `[JavTes] Detected unqualified non-static method invocation: ${detected.methodName} (${detected.callCount} call(s)).`
+                            `[JavTes] Detected non-static method invocation: ${detected.methodName} (${detected.callCount} call(s)).`
                         );
                     }
 
@@ -2423,7 +2352,7 @@ Return ONLY the complete repaired Java source code.
 
                     for (const skipped of invocationRepair.skipped) {
                         console.warn(
-                            `[JavTes] Skipped deterministic correction for ${skipped.methodName}: ${skipped.reason}`
+                            `[JavTes] Skipped correction for ${skipped.methodName}: ${skipped.reason}`
                         );
                     }
 
@@ -2500,7 +2429,6 @@ Return ONLY the complete repaired Java source code.
                         );
                     }
 
-
                     // ======================================
                     // CHECK TEST METHOD PRESERVATION
                     // ======================================
@@ -2510,6 +2438,16 @@ Return ONLY the complete repaired Java source code.
 
                     const repairedTestMethods =
                         extractTestMethodNames(repairedTestCode);
+
+                    console.log(
+                        "[JavTes] Original test methods:",
+                        originalTestMethods
+                    );
+
+                    console.log(
+                        "[JavTes] Repaired test methods:",
+                        repairedTestMethods
+                    );
 
                     const removedTestMethods =
                         originalTestMethods.filter(
@@ -2542,7 +2480,6 @@ Return ONLY the complete repaired Java source code.
                             "No valid test methods were detected in the repaired code."
                         );
                     }
-
 
                     // ======================================
                     // RUN MAVEN ON REPAIRED CODE
@@ -2577,8 +2514,6 @@ Return ONLY the complete repaired Java source code.
                     } else {
                         repairError =
                             "Repaired test code still failed Maven validation.";
-
-                        generatedTestCode = repairedTestCode;
 
                         console.error(
                             "[JavTes] Repaired tests failed Maven validation.",
@@ -2623,7 +2558,9 @@ Return ONLY the complete repaired Java source code.
                 success: true,
                 message: repairAttempted
                     ? "Generated tests were repaired and passed Maven validation."
-                    : "Generated tests passed Maven validation.",
+                    : deterministicInvocationRepairApplied
+                        ? "Generated tests were corrected and passed Maven validation."
+                        : "Generated tests passed Maven validation.",
                 generatedTestCode,
                 testClassName,
                 testFilePath: testRelativePath,

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
-    repairUnqualifiedNonStaticInvocations
+    repairNonStaticMethodInvocations
 } from "../utils/javaMethodInvocationRepair.js";
 
 
@@ -19,6 +19,17 @@ function createDiagnostic(
 }
 
 
+function createStaticContextDiagnostic(
+    methodName,
+    parameterTypes,
+    testClassName = "DiscountCalculatorTest"
+) {
+    return [
+        `[ERROR] C:\\temp\\${testClassName}.java:[57,78] non-static method ${methodName}(${parameterTypes}) cannot be referenced from a static context`
+    ].join("\n");
+}
+
+
 function repair({
     productionSource,
     testSource,
@@ -26,7 +37,7 @@ function repair({
     productionClassName = "DiscountCalculator",
     testClassName = "DiscountCalculatorTest"
 }) {
-    return repairUnqualifiedNonStaticInvocations({
+    return repairNonStaticMethodInvocations({
         productionSource,
         testSource,
         compilerOutput: diagnostics,
@@ -71,6 +82,114 @@ class DiscountCalculatorTest {
         (result.code.match(/new DiscountCalculator\(\)\.calculateFinalPrice/g) || []).length,
         2
     );
+});
+
+
+test("replaces production-class receivers for static-context diagnostics", () => {
+    const testSource = `package com.example;
+import org.junit.jupiter.api.Test;
+import static org.junit.jupiter.api.Assertions.*;
+class DiscountCalculatorTest {
+    @Test void highPrice() {
+        assertEquals(96.0, DiscountCalculator.calculateFinalPrice(120.0, true));
+    }
+    @Test void negativePrice() {
+        assertThrows(IllegalArgumentException.class,
+            () -> DiscountCalculator.calculateFinalPrice(-1.0, true));
+    }
+}`;
+
+    const result = repair({
+        productionSource: discountCalculatorSource,
+        testSource,
+        diagnostics: createStaticContextDiagnostic(
+            "calculateFinalPrice",
+            "double,boolean"
+        )
+    });
+
+    assert.equal(result.corrections[0].callCount, 2);
+    assert.equal(
+        (result.code.match(/new DiscountCalculator\(\)\.calculateFinalPrice/g) || []).length,
+        2
+    );
+});
+
+
+test("replaces fully qualified production-class receivers only", () => {
+    const testSource = `package com.example;
+class DiscountCalculatorTest {
+    void testPrice() {
+        com.example.DiscountCalculator.calculateFinalPrice(1.0, false);
+        calculator.calculateFinalPrice(2.0, true);
+    }
+}`;
+
+    const result = repair({
+        productionSource: discountCalculatorSource,
+        testSource,
+        diagnostics: createStaticContextDiagnostic(
+            "calculateFinalPrice",
+            "double,boolean"
+        )
+    });
+
+    assert.match(
+        result.code,
+        /new DiscountCalculator\(\)\.calculateFinalPrice\(1\.0, false\)/
+    );
+    assert.match(
+        result.code,
+        /calculator\.calculateFinalPrice\(2\.0, true\)/
+    );
+    assert.equal(result.corrections[0].callCount, 1);
+});
+
+
+test("corrects class receivers returned by AI after a missing-symbol error", () => {
+    const testSource = `package com.example;
+class DiscountCalculatorTest {
+    void testPrice() {
+        DiscountCalculator.calculateFinalPrice(1.0, false);
+    }
+}`;
+
+    const result = repair({
+        productionSource: discountCalculatorSource,
+        testSource,
+        diagnostics: createDiagnostic(
+            "calculateFinalPrice",
+            "double,boolean"
+        )
+    });
+
+    assert.match(
+        result.code,
+        /new DiscountCalculator\(\)\.calculateFinalPrice\(1\.0, false\)/
+    );
+});
+
+
+test("ignores static-context diagnostics from a different source file", () => {
+    const testSource = `package com.example;
+class DiscountCalculatorTest {
+    void testPrice() {
+        DiscountCalculator.calculateFinalPrice(1.0, false);
+    }
+}`;
+
+    const result = repair({
+        productionSource: discountCalculatorSource,
+        testSource,
+        diagnostics: createStaticContextDiagnostic(
+            "calculateFinalPrice",
+            "double,boolean",
+            "OtherTest"
+        )
+    });
+
+    assert.equal(result.code, testSource);
+    assert.equal(result.corrections.length, 0);
 });
 
 

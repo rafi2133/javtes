@@ -836,6 +836,7 @@ function findMissingMethodDiagnostics(
 
             if (parameterTypes) {
                 diagnostics.push({
+                    kind: "missing-symbol",
                     methodName: methodMatch[1],
                     parameterTypes
                 });
@@ -857,6 +858,57 @@ function findMissingMethodDiagnostics(
     }
 
     return [...uniqueDiagnostics.values()];
+}
+
+
+function findNonStaticContextDiagnostics(
+    compilerOutput,
+    testClassName
+) {
+    const methodPattern =
+        /\bnon-static method\s+([A-Za-z_$][\w$]*)\s*\(([^)]*)\)\s+cannot be referenced from a static context/g;
+    const escapedTestClassName = testClassName.replace(
+        /[.*+?^${}()|[\]\\]/g,
+        "\\$&"
+    );
+    const testFilePattern = new RegExp(
+        `(?:^|[\\\\/])${escapedTestClassName}\\.java:\\[\\d+,\\d+\\]`
+    );
+    const diagnostics = [];
+    let methodMatch;
+
+    while ((methodMatch = methodPattern.exec(compilerOutput)) !== null) {
+        const lineStart = compilerOutput.lastIndexOf(
+            "\n",
+            methodMatch.index
+        ) + 1;
+        const lineEnd = compilerOutput.indexOf(
+            "\n",
+            methodMatch.index
+        );
+        const diagnosticLine = compilerOutput.slice(
+            lineStart,
+            lineEnd < 0 ? compilerOutput.length : lineEnd
+        );
+
+        if (!testFilePattern.test(diagnosticLine)) {
+            continue;
+        }
+
+        const parameterTypes = splitDiagnosticParameterTypes(
+            methodMatch[2]
+        );
+
+        if (parameterTypes) {
+            diagnostics.push({
+                kind: "static-context",
+                methodName: methodMatch[1],
+                parameterTypes
+            });
+        }
+    }
+
+    return diagnostics;
 }
 
 
@@ -917,6 +969,119 @@ function getInvocationInsertionStart(tokens, methodTokenIndex) {
     }
 
     return tokens[methodTokenIndex].start;
+}
+
+
+function getClassQualifiedCallTokens(
+    tokens,
+    classInfo,
+    methodName,
+    productionPackageName,
+    productionClassName
+) {
+    const validReceivers = new Set([
+        productionClassName,
+        productionPackageName
+            ? `${productionPackageName}.${productionClassName}`
+            : productionClassName
+    ]);
+    const callTokens = [];
+
+    for (
+        let methodIndex = classInfo.bodyOpenIndex + 1;
+        methodIndex < classInfo.bodyCloseIndex;
+        methodIndex += 1
+    ) {
+        if (
+            tokens[methodIndex].kind !== "identifier" ||
+            tokens[methodIndex].value !== methodName ||
+            tokens[methodIndex + 1]?.value !== "("
+        ) {
+            continue;
+        }
+
+        let receiverSeparatorIndex = methodIndex - 1;
+
+        if (tokens[receiverSeparatorIndex]?.value === ">") {
+            let genericDepth = 0;
+
+            for (
+                ;
+                receiverSeparatorIndex >= classInfo.bodyOpenIndex;
+                receiverSeparatorIndex -= 1
+            ) {
+                if (tokens[receiverSeparatorIndex].value === ">") {
+                    genericDepth += 1;
+                } else if (tokens[receiverSeparatorIndex].value === "<") {
+                    genericDepth -= 1;
+
+                    if (genericDepth === 0) {
+                        receiverSeparatorIndex -= 1;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (tokens[receiverSeparatorIndex]?.value !== ".") {
+            continue;
+        }
+
+        let receiverEndIndex = receiverSeparatorIndex - 1;
+
+        if (tokens[receiverEndIndex]?.kind !== "identifier") {
+            continue;
+        }
+
+        let receiverStartIndex = receiverEndIndex;
+
+        while (
+            tokens[receiverStartIndex - 1]?.value === "." &&
+            tokens[receiverStartIndex - 2]?.kind === "identifier"
+        ) {
+            receiverStartIndex -= 2;
+        }
+
+        const receiverName = tokens
+            .slice(receiverStartIndex, receiverEndIndex + 1)
+            .map(token => token.value)
+            .join("");
+
+        if (!validReceivers.has(receiverName)) {
+            continue;
+        }
+
+        const closeParenthesisIndex = findMatchingToken(
+            tokens,
+            methodIndex + 1,
+            "(",
+            ")"
+        );
+
+        if (closeParenthesisIndex < 0) {
+            continue;
+        }
+
+        const declarationTerminator = getDeclarationTerminator(
+            tokens,
+            closeParenthesisIndex
+        );
+
+        if (
+            declarationTerminator >= 0 &&
+            tokens[declarationTerminator].value === "{"
+        ) {
+            continue;
+        }
+
+        callTokens.push({
+            ...tokens[methodIndex],
+            receiverStart: tokens[receiverStartIndex].start,
+            receiverEnd: tokens[receiverEndIndex].end
+        });
+    }
+
+    return callTokens;
 }
 
 
@@ -1016,7 +1181,7 @@ function hasSameSignature(leftTypes, rightTypes) {
 }
 
 
-export function repairUnqualifiedNonStaticInvocations({
+export function repairNonStaticMethodInvocations({
     productionSource,
     testSource,
     compilerOutput,
@@ -1074,11 +1239,17 @@ export function repairUnqualifiedNonStaticInvocations({
         productionClass
     );
     const testMembers = parseClassMembers(testTokens, testClass);
-    const compilerDiagnostics = findMissingMethodDiagnostics(
-        compilerOutput,
-        testClassName,
-        testPackageName
-    );
+    const compilerDiagnostics = [
+        ...findMissingMethodDiagnostics(
+            compilerOutput,
+            testClassName,
+            testPackageName
+        ),
+        ...findNonStaticContextDiagnostics(
+            compilerOutput,
+            testClassName
+        )
+    ];
     const edits = [];
     const seenEdits = new Set();
     const detected = [];
@@ -1120,18 +1291,58 @@ export function repairUnqualifiedNonStaticInvocations({
 
         if (
             matchingMethods.size === 0 ||
-            sameNamedMethods.some(method => method.isStatic) ||
-            hasExplicitStaticImport(testTokens, methodName)
+            sameNamedMethods.some(method => method.isStatic)
         ) {
             continue;
         }
 
-        const callTokens = getUnqualifiedCallTokens(
-            testTokens,
-            testClass,
-            methodName,
-            new Set(testMembers.methods.map(method => method.name))
+        const callTokens = [];
+        const hasMissingSymbolDiagnostic = methodDiagnostics.some(
+            diagnostic => diagnostic.kind === "missing-symbol"
         );
+        const hasStaticContextDiagnostic = methodDiagnostics.some(
+            diagnostic => diagnostic.kind === "static-context"
+        );
+
+        if (
+            (
+                hasMissingSymbolDiagnostic ||
+                hasStaticContextDiagnostic
+            ) &&
+            !hasExplicitStaticImport(testTokens, methodName)
+        ) {
+            callTokens.push(
+                ...getUnqualifiedCallTokens(
+                    testTokens,
+                    testClass,
+                    methodName,
+                    new Set(testMembers.methods.map(method => method.name))
+                ).map(callToken => ({
+                    ...callToken,
+                    editStart: callToken.insertionStart,
+                    editEnd: callToken.insertionStart
+                }))
+            );
+        }
+
+        if (
+            hasMissingSymbolDiagnostic ||
+            hasStaticContextDiagnostic
+        ) {
+            callTokens.push(
+                ...getClassQualifiedCallTokens(
+                    testTokens,
+                    testClass,
+                    methodName,
+                    productionPackageName,
+                    productionClassName
+                ).map(callToken => ({
+                    ...callToken,
+                    editStart: callToken.receiverStart,
+                    editEnd: callToken.receiverEnd
+                }))
+            );
+        }
 
         if (callTokens.length === 0) {
             continue;
@@ -1166,8 +1377,11 @@ export function repairUnqualifiedNonStaticInvocations({
 
             seenEdits.add(callToken.start);
             edits.push({
-                start: callToken.insertionStart,
-                value: `new ${productionClassName}().`
+                start: callToken.editStart,
+                end: callToken.editEnd,
+                value: callToken.receiverStart === undefined
+                    ? `new ${productionClassName}().`
+                    : `new ${productionClassName}()`
             });
         }
 
@@ -1205,7 +1419,7 @@ export function repairUnqualifiedNonStaticInvocations({
         correctedCode =
             correctedCode.slice(0, edit.start) +
             edit.value +
-            correctedCode.slice(edit.start);
+            correctedCode.slice(edit.end);
     }
 
     return {
