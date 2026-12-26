@@ -12,6 +12,7 @@ import {
 
 import "./ProjectExplorer.css";
 
+
 function ProjectExplorer({ project, onClose }) {
     const [files, setFiles] = useState([]);
     const [selectedFile, setSelectedFile] = useState(null);
@@ -19,51 +20,268 @@ function ProjectExplorer({ project, onClose }) {
 
     const [loading, setLoading] = useState(true);
     const [readingFile, setReadingFile] = useState(false);
-    const [error, setError] = useState("");
 
-    // Initial test generation
     const [generatingTests, setGeneratingTests] = useState(false);
-    const [generatedTest, setGeneratedTest] = useState(null);
-
-    // Saving initial generated tests
     const [savingTests, setSavingTests] = useState(false);
+    const [runningTests, setRunningTests] = useState(false);
+    const [refiningTests, setRefiningTests] = useState(false);
+
+    const [testPreview, setTestPreview] = useState(null);
+    const [sourceFilePath, setSourceFilePath] = useState("");
+
     const [saveConflict, setSaveConflict] = useState(false);
     const [saveMessage, setSaveMessage] = useState("");
 
-    // Maven execution and coverage
-    const [runningTests, setRunningTests] = useState(false);
-    const [runResult, setRunResult] = useState(null);
-
-    // Coverage-guided refinement
-    const [refiningTests, setRefiningTests] = useState(false);
+    const [testResults, setTestResults] = useState(null);
     const [refinementResult, setRefinementResult] = useState(null);
 
-    // Saving refined tests
-    const [savingRefinedTests, setSavingRefinedTests] = useState(false);
-    const [refinedSaveConflict, setRefinedSaveConflict] = useState(false);
-    const [refinedSaveMessage, setRefinedSaveMessage] = useState("");
+    const [error, setError] = useState("");
 
-    const isMainJavaFile =
-        selectedFile?.type === "java" &&
-        selectedFile?.sourceSet === "main";
 
-    const isBusy =
-        readingFile ||
-        generatingTests ||
-        runningTests ||
-        refiningTests ||
-        savingTests ||
-        savingRefinedTests;
+    // ------------------------------------------
+    // CONVERT BACKEND FILE RESPONSE TO UI FILES
+    // ------------------------------------------
 
-    // Refresh the project file list
-    const refreshProjectFiles = async () => {
-        const data = await getProjectFiles(project._id);
-        setFiles(data.files);
+    const normalizeProjectFiles = (data) => {
+        if (
+            !data ||
+            data.success !== true ||
+            !data.files ||
+            typeof data.files !== "object"
+        ) {
+            throw new Error(
+                data?.message ||
+                "Backend returned an invalid project files response."
+            );
+        }
+
+        const sourceFiles = (data.files.source || []).map(file => ({
+            ...file,
+            type: "java",
+            sourceSet: "main"
+        }));
+
+        const testFiles = (data.files.tests || []).map(file => ({
+            ...file,
+            type: "java",
+            sourceSet: "test"
+        }));
+
+        const configFiles = data.files.pom
+            ? [{
+                ...data.files.pom,
+                type: "config",
+                sourceSet: "config"
+            }]
+            : [];
+
+        return [
+            ...configFiles,
+            ...sourceFiles,
+            ...testFiles
+        ];
     };
 
-    // Save initial generated JUnit tests
-    const handleSaveGeneratedTests = async (overwrite = false) => {
-        if (!generatedTest || !selectedFile) {
+
+    // ------------------------------------------
+    // LOAD PROJECT FILES
+    // ------------------------------------------
+
+    const refreshProjectFiles = async () => {
+        const data = await getProjectFiles(project._id);
+        const normalizedFiles = normalizeProjectFiles(data);
+
+        setFiles(normalizedFiles);
+
+        return normalizedFiles;
+    };
+
+
+    useEffect(() => {
+        let cancelled = false;
+
+        const loadFiles = async () => {
+            try {
+                setLoading(true);
+                setError("");
+
+                setFiles([]);
+                setSelectedFile(null);
+                setFileContent("");
+
+                setTestPreview(null);
+                setTestResults(null);
+                setRefinementResult(null);
+
+                const data = await getProjectFiles(project._id);
+
+                if (cancelled) return;
+
+                const normalizedFiles = normalizeProjectFiles(data);
+
+                setFiles(normalizedFiles);
+
+                const firstFile =
+                    normalizedFiles.find(
+                        file =>
+                            file.type === "java" &&
+                            file.sourceSet === "main"
+                    ) ||
+                    normalizedFiles.find(
+                        file => file.type === "config"
+                    ) ||
+                    normalizedFiles.find(
+                        file => file.type === "java"
+                    );
+
+                if (firstFile) {
+                    setSelectedFile(firstFile);
+
+                    const contentData = await getProjectFileContent(
+                        project._id,
+                        firstFile.path
+                    );
+
+                    if (cancelled) return;
+
+                    setFileContent(contentData.content || "");
+                }
+
+            } catch (err) {
+                if (!cancelled) {
+                    setError(
+                        err.response?.data?.message ||
+                        err.message ||
+                        "Unable to load project files."
+                    );
+                }
+            } finally {
+                if (!cancelled) {
+                    setLoading(false);
+                }
+            }
+        };
+
+        if (project?._id) {
+            loadFiles();
+        }
+
+        return () => {
+            cancelled = true;
+        };
+    }, [project?._id]);
+
+
+    // ------------------------------------------
+    // READ SELECTED FILE
+    // ------------------------------------------
+
+    const handleFileClick = async (file) => {
+        try {
+            setReadingFile(true);
+            setError("");
+
+            setSelectedFile(file);
+            setFileContent("");
+
+            setTestPreview(null);
+            setSaveConflict(false);
+            setSaveMessage("");
+
+            setRefinementResult(null);
+
+            if (file.sourceSet === "main") {
+                setSourceFilePath(file.path);
+            }
+
+            const data = await getProjectFileContent(
+                project._id,
+                file.path
+            );
+
+            setFileContent(data.content || "");
+
+        } catch (err) {
+            setError(
+                err.response?.data?.message ||
+                err.message ||
+                "Unable to read this file."
+            );
+        } finally {
+            setReadingFile(false);
+        }
+    };
+
+
+    // ------------------------------------------
+    // GENERATE JUNIT TESTS
+    // POST /projects/:id/generate-tests
+    // Body: { filePath }
+    // ------------------------------------------
+
+    const handleGenerateTests = async () => {
+        if (
+            !selectedFile ||
+            selectedFile.type !== "java" ||
+            selectedFile.sourceSet !== "main"
+        ) {
+            setError("Select a Java source file before generating tests.");
+            return;
+        }
+
+        try {
+            setGeneratingTests(true);
+            setError("");
+
+            setTestPreview(null);
+            setTestResults(null);
+            setRefinementResult(null);
+
+            setSaveConflict(false);
+            setSaveMessage("");
+
+            setSourceFilePath(selectedFile.path);
+
+            const data = await generateTests(
+                project._id,
+                selectedFile.path
+            );
+
+            if (!data.success) {
+                throw new Error(
+                    data.message || "Test generation failed."
+                );
+            }
+
+            setTestPreview({
+                type: "generated",
+                code: data.generatedTestCode,
+                testClassName: data.testClassName,
+                testFilePath: data.testFilePath,
+                model: data.model,
+                validation: data.validation
+            });
+
+        } catch (err) {
+            setError(
+                err.response?.data?.message ||
+                err.message ||
+                "Unable to generate tests."
+            );
+        } finally {
+            setGeneratingTests(false);
+        }
+    };
+
+
+    // ------------------------------------------
+    // SAVE GENERATED OR REFINED TESTS
+    // Body: { filePath, generatedTestCode, overwrite }
+    // ------------------------------------------
+
+    const handleSaveTests = async (overwrite = false) => {
+        if (!testPreview || !sourceFilePath) {
+            setError("There is no test code available to save.");
             return;
         }
 
@@ -74,8 +292,8 @@ function ProjectExplorer({ project, onClose }) {
 
             const data = await saveGeneratedTests(
                 project._id,
-                generatedTest.sourceFile || selectedFile.path,
-                generatedTest.generatedTestCode,
+                sourceFilePath,
+                testPreview.code,
                 overwrite
             );
 
@@ -86,35 +304,36 @@ function ProjectExplorer({ project, onClose }) {
             }
 
             setSaveConflict(false);
+
             setSaveMessage(
                 `Tests saved successfully: ${data.testFilePath}`
             );
 
-            await refreshProjectFiles();
-            // Remove the outdated initial generated-test preview
-setGeneratedTest(null);
+            const refreshedFiles = await refreshProjectFiles();
 
-            // Select the newly saved test file
-            const refreshedData = await getProjectFiles(project._id);
-
-            const savedFile = refreshedData.files.find(
+            const savedFile = refreshedFiles.find(
                 file => file.path === data.testFilePath
             );
 
             if (savedFile) {
                 setSelectedFile(savedFile);
+                setReadingFile(true);
 
                 const contentData = await getProjectFileContent(
                     project._id,
                     savedFile.path
                 );
 
-                setFileContent(contentData.file.content);
+                setFileContent(contentData.content || "");
             }
 
         } catch (err) {
-            if (err.response?.status === 409) {
+            if (
+                err.response?.status === 409 ||
+                err.response?.data?.overwriteRequired
+            ) {
                 setSaveConflict(true);
+
                 setSaveMessage(
                     "A test file already exists. Confirm before replacing it."
                 );
@@ -127,21 +346,36 @@ setGeneratedTest(null);
             }
         } finally {
             setSavingTests(false);
+            setReadingFile(false);
         }
     };
 
-    // Execute Maven tests and retrieve JaCoCo coverage
+
+    // ------------------------------------------
+    // RUN MAVEN TESTS AND READ JACOCO COVERAGE
+    // Body: { filePath }
+    // ------------------------------------------
+
     const handleRunTests = async () => {
-        if (!isMainJavaFile) {
+        if (
+            !selectedFile ||
+            selectedFile.type !== "java" ||
+            selectedFile.sourceSet !== "main"
+        ) {
+            setError(
+                "Select a Java source file to run tests and inspect its coverage."
+            );
             return;
         }
 
         try {
             setRunningTests(true);
             setError("");
-            setRunResult(null);
+
+            setTestResults(null);
             setRefinementResult(null);
-            setRefinedSaveMessage("");
+
+            setSourceFilePath(selectedFile.path);
 
             const data = await runTests(
                 project._id,
@@ -150,35 +384,49 @@ setGeneratedTest(null);
 
             if (!data.success) {
                 throw new Error(
-                    data.message || "Maven execution failed."
+                    data.message || "Maven test execution failed."
                 );
             }
 
-            setRunResult(data);
+            setTestResults(data);
 
         } catch (err) {
             setError(
                 err.response?.data?.message ||
                 err.message ||
-                "Unable to execute Maven tests."
+                "Unable to run Maven tests."
             );
         } finally {
             setRunningTests(false);
         }
     };
 
-    // Request coverage-guided test refinement
+
+    // ------------------------------------------
+    // REFINE EXISTING TESTS
+    // Body: { filePath }
+    // ------------------------------------------
+
     const handleRefineTests = async () => {
-        if (!isMainJavaFile) {
+        if (
+            !selectedFile ||
+            selectedFile.type !== "java" ||
+            selectedFile.sourceSet !== "main"
+        ) {
+            setError(
+                "Select a Java source file before refining tests."
+            );
             return;
         }
 
         try {
             setRefiningTests(true);
             setError("");
+
+            setTestPreview(null);
             setRefinementResult(null);
-            setRefinedSaveMessage("");
-            setRefinedSaveConflict(false);
+
+            setSourceFilePath(selectedFile.path);
 
             const data = await refineTests(
                 project._id,
@@ -193,335 +441,231 @@ setGeneratedTest(null);
 
             setRefinementResult(data);
 
+            if (data.refinementNeeded && data.refinedTestCode) {
+                setTestPreview({
+                    type: "refined",
+                    code: data.refinedTestCode,
+                    testClassName: data.testClassName,
+                    testFilePath: data.testFilePath,
+                    model: "Local Ollama model",
+                    validation: data.validation
+                });
+            } else {
+                setTestPreview(null);
+            }
+
         } catch (err) {
             setError(
                 err.response?.data?.message ||
                 err.message ||
-                "Unable to refine tests."
+                "Unable to refine existing tests."
             );
         } finally {
             setRefiningTests(false);
         }
     };
 
-    // Save refined tests separately from the initial generated tests
-    const handleSaveRefinedTests = async (overwrite = false) => {
-        if (
-            !refinementResult?.refinedTestCode ||
-            !selectedFile
-        ) {
-            return;
-        }
 
-        try {
-            setSavingRefinedTests(true);
-            setError("");
-            setRefinedSaveMessage("");
+    // ------------------------------------------
+    // RENDER FILE ITEM
+    // ------------------------------------------
 
-            const data = await saveGeneratedTests(
-                project._id,
-                refinementResult.sourceFile || selectedFile.path,
-                refinementResult.refinedTestCode,
-                overwrite
-            );
+    // ------------------------------------------
+    // RENDER FILE ITEM
+    // ------------------------------------------
 
-            if (!data.success) {
-                throw new Error(
-                    data.message || "Unable to save refined tests."
-                );
-            }
+    const renderFile = (file) => {
+        const isSelected = selectedFile?.path === file.path;
 
-            setRefinedSaveConflict(false);
+        return (
+            <button
+                type="button"
+                key={file.path}
+                onClick={() => handleFileClick(file)}
+                aria-current={isSelected ? "true" : undefined}
+                title={file.path}
+                className={`
+                group flex w-full items-center gap-3
+                rounded-lg border px-3 py-2.5
+                text-left text-sm
+                transition-all duration-200
+                focus:outline-none focus:ring-2 focus:ring-blue-500
+                ${isSelected
+                        ? "border-blue-500 bg-blue-500/10 text-blue-600 shadow-sm dark:text-blue-400 cursor-pointer"
+                        : "border-transparent bg-transparent text-gray-600 hover:border-gray-200 hover:bg-gray-100 dark:text-gray-700 dark:hover:border-gray-700 dark:hover:bg-gray-400 cursor-pointer"
+                    }
+            `}
+            >
+                <span
+                    className={`
+                    flex h-8 w-8 shrink-0 items-center justify-center
+                    rounded-md text-base
+                    ${isSelected
+                            ? "bg-blue-500 text-blue-800 dark:text-blue-800"
+                            : "bg-gray-100 text-black dark:bg-gray-400 dark:text-gray-800"
+                        }
+                `}
+                >
+                    {file.type === "config" ? "⚙" : "J"}
+                </span>
 
-            setRefinedSaveMessage(
-                `Refined tests saved successfully: ${data.testFilePath}`
-            );
+                <span className="min-w-0 flex-1 truncate font-medium">
+                    {file.name}
+                </span>
 
-            await refreshProjectFiles();
-
-        } catch (err) {
-            if (err.response?.status === 409) {
-                setRefinedSaveConflict(true);
-                setRefinedSaveMessage(
-                    "A test file already exists. Confirm before replacing it."
-                );
-            } else {
-                setError(
-                    err.response?.data?.message ||
-                    err.message ||
-                    "Unable to save refined tests."
-                );
-            }
-        } finally {
-            setSavingRefinedTests(false);
-        }
+                {isSelected && (
+                    <span className="shrink-0 text-xs font-semibold text-blue-600 dark:text-blue-800">
+                        Selected
+                    </span>
+                )}
+            </button>
+        );
     };
 
-    // Load project files when a project is selected
-    useEffect(() => {
-        let cancelled = false;
 
-        const loadFiles = async () => {
-            try {
-                setLoading(true);
-                setError("");
-                setFiles([]);
-                setSelectedFile(null);
-                setFileContent("");
-                setGeneratedTest(null);
-                setRunResult(null);
-                setRefinementResult(null);
-                setSaveMessage("");
-                setRefinedSaveMessage("");
+    // ------------------------------------------
+    // COVERAGE METRIC HELPERS
+    // ------------------------------------------
 
-                const data = await getProjectFiles(project._id);
+    const getMetric = (coverage, metricName) => {
+        if (!coverage) return null;
 
-                if (cancelled) return;
+        const selectedClass = coverage.selectedClass;
 
-                setFiles(data.files);
-
-                // Select the first main Java source file
-                const firstFile =
-                    data.files.find(
-                        file =>
-                            file.type === "java" &&
-                            file.sourceSet === "main"
-                    ) ||
-                    data.files.find(file => file.type === "config");
-
-                if (firstFile) {
-                    setSelectedFile(firstFile);
-
-                    const contentData = await getProjectFileContent(
-                        project._id,
-                        firstFile.path
-                    );
-
-                    if (cancelled) return;
-
-                    setFileContent(contentData.file.content);
-                }
-
-            } catch (err) {
-                if (!cancelled) {
-                    setError(
-                        err.response?.data?.message ||
-                        "Unable to load project files."
-                    );
-                }
-            } finally {
-                if (!cancelled) {
-                    setLoading(false);
-                }
-            }
+        const metricAliases = {
+            instructions: ["instructions", "instruction"],
+            branches: ["branches", "branch"],
+            lines: ["lines", "line"],
+            methods: ["methods", "method"],
+            complexity: ["complexity"]
         };
 
-        loadFiles();
+        const aliases = metricAliases[metricName] || [metricName];
 
-        return () => {
-            cancelled = true;
-        };
+        for (const alias of aliases) {
+            const metric =
+                selectedClass?.metrics?.[alias] ||
+                selectedClass?.counters?.[alias] ||
+                coverage.total?.[alias];
 
-    }, [project._id]);
-
-    // Read a selected file
-    const handleFileClick = async (file) => {
-        try {
-            setReadingFile(true);
-            setError("");
-
-            setSelectedFile(file);
-            setGeneratedTest(null);
-            setRunResult(null);
-            setRefinementResult(null);
-
-            setSaveConflict(false);
-            setSaveMessage("");
-            setRefinedSaveConflict(false);
-            setRefinedSaveMessage("");
-
-            setFileContent("");
-
-            const data = await getProjectFileContent(
-                project._id,
-                file.path
-            );
-
-            setFileContent(data.file.content);
-
-        } catch (err) {
-            setError(
-                err.response?.data?.message ||
-                "Unable to read this file."
-            );
-        } finally {
-            setReadingFile(false);
-        }
-    };
-
-    // Generate initial JUnit 5 tests
-    const handleGenerateTests = async () => {
-        if (!isMainJavaFile) {
-            return;
-        }
-
-        try {
-            setGeneratingTests(true);
-            setError("");
-            setGeneratedTest(null);
-            setSaveMessage("");
-            setSaveConflict(false);
-
-            const data = await generateTests(
-                project._id,
-                selectedFile.path
-            );
-
-            if (!data.success) {
-                throw new Error(
-                    data.message || "Test generation failed."
-                );
+            if (metric) {
+                return metric;
             }
-
-            setGeneratedTest(data);
-
-        } catch (err) {
-            setError(
-                err.response?.data?.message ||
-                err.message ||
-                "Unable to generate tests."
-            );
-        } finally {
-            setGeneratingTests(false);
         }
+
+        return null;
     };
 
-    // Organize project files
+
+    const renderCoverageMetric = (label, metric) => {
+        if (!metric) {
+            return (
+                <div className="coverage-metric" key={label}>
+                    <span>{label}</span>
+                    <strong>N/A</strong>
+                </div>
+            );
+        }
+
+        const percentage =
+            metric.percentage === null ||
+                metric.percentage === undefined
+                ? "N/A"
+                : `${metric.percentage}%`;
+
+        return (
+            <div className="coverage-metric" key={label}>
+                <span>{label}</span>
+
+                <strong>{percentage}</strong>
+
+                <small>
+                    {metric.covered ?? 0} covered /{" "}
+                    {metric.total ?? 0} total
+                </small>
+            </div>
+        );
+    };
+
+
     const mainFiles = files.filter(
-        file => file.sourceSet === "main"
+        file =>
+            file.type === "java" &&
+            file.sourceSet === "main"
     );
 
     const testFiles = files.filter(
-        file => file.sourceSet === "test"
+        file =>
+            file.type === "java" &&
+            file.sourceSet === "test"
     );
 
     const configFiles = files.filter(
         file => file.type === "config"
     );
 
-    // Coverage metrics for the selected application class
-    const selectedClassMetrics =
-        runResult?.coverage?.targetClass?.metrics;
 
-    const coverageCards = selectedClassMetrics
-        ? [
-            {
-                label: "Instructions",
-                metric: selectedClassMetrics.instructions
-            },
-            {
-                label: "Branches",
-                metric: selectedClassMetrics.branches
-            },
-            {
-                label: "Lines",
-                metric: selectedClassMetrics.lines
-            },
-            {
-                label: "Methods",
-                metric: selectedClassMetrics.methods
-            }
-        ]
-        : [];
-
-    // Coverage metrics returned by the refinement endpoint
-    const refinementCoverageCards = refinementResult?.baselineCoverage
-        ? [
-            {
-                label: "Instructions",
-                metric: refinementResult.baselineCoverage.instructions
-            },
-            {
-                label: "Branches",
-                metric: refinementResult.baselineCoverage.branches
-            },
-            {
-                label: "Lines",
-                metric: refinementResult.baselineCoverage.lines
-            }
-        ]
-        : [];
-
-    // Extract the JUnit test summary from Maven output
-    const testSummary = runResult?.output?.match(
-        /Tests run:\s*\d+,\s*Failures:\s*\d+,\s*Errors:\s*\d+,\s*Skipped:\s*\d+/
-    )?.[0];
-
-    // Reusable file item
-    const renderFile = (file) => (
-        <button
-            key={file.path}
-            type="button"
-            className={`file-item ${
-                selectedFile?.path === file.path
-                    ? "selected"
-                    : ""
-            }`}
-            onClick={() => handleFileClick(file)}
-        >
-            <span className="file-icon">
-                {file.type === "config" ? "⚙" : "☕"}
-            </span>
-
-            <span className="file-name">
-                {file.name}
-            </span>
-        </button>
-    );
+    // ------------------------------------------
+    // INTERFACE
+    // ------------------------------------------
 
     return (
-        <section className="explorer-container ">
-            {/* Explorer header */}
-            <header className="explorer-header">
+        <section className="project-explorer">
+
+            <div className="explorer-header">
+
                 <div>
-                    <h2>{project.name}</h2>
+                    <h2>{project?.name || "Java Project"}</h2>
 
                     <p>
-                        Java Maven Project · Project Explorer
+                        Browse source files, generate JUnit tests,
+                        execute Maven tests and inspect coverage.
                     </p>
                 </div>
 
-                <button
-                    type="button"
-                    className="close-explorer btn"
-                    onClick={onClose}
-                >
-                    Close Explorer
-                </button>
-            </header>
+                {onClose && (
+                    <button
+                        type="button"
+                        className=" btn"
+                        onClick={onClose}
+                    >
+                        Close
+                    </button>
+                )}
 
-            {/* Error message */}
+            </div>
+
+
             {error && (
-                <div className="explorer-error ">
+                <div className="explorer-error">
                     {error}
+
+                    <button
+                        type="button"
+                        onClick={() => setError("")}
+                    >
+                        ×
+                    </button>
                 </div>
             )}
 
+
             {loading ? (
-                <div className="explorer-loading ">
+                <div className="explorer-loading">
                     Loading Java project files...
                 </div>
             ) : (
                 <div className="explorer-layout">
 
-                    {/* Left file explorer */}
+                    {/* LEFT: PROJECT FILES */}
+
                     <aside className="file-sidebar">
 
                         <div className="sidebar-title">
                             PROJECT FILES
                         </div>
 
-                        {/* Configuration files */}
+
                         {configFiles.length > 0 && (
                             <div className="file-group">
                                 <h4>Configuration</h4>
@@ -530,7 +674,7 @@ setGeneratedTest(null);
                             </div>
                         )}
 
-                        {/* Main Java source files */}
+
                         <div className="file-group">
                             <h4>Source Code</h4>
 
@@ -543,7 +687,7 @@ setGeneratedTest(null);
                             )}
                         </div>
 
-                        {/* Test Java files */}
+
                         {testFiles.length > 0 && (
                             <div className="file-group">
                                 <h4>Test Code</h4>
@@ -552,16 +696,18 @@ setGeneratedTest(null);
                             </div>
                         )}
 
+
                         <div className="file-count">
                             {files.length} files detected
                         </div>
 
                     </aside>
 
-                    {/* Right source code viewer */}
+
+                    {/* RIGHT: CODE AND TESTING */}
+
                     <main className="code-panel">
 
-                        {/* Code toolbar */}
                         <div className="code-toolbar">
 
                             <div>
@@ -570,60 +716,77 @@ setGeneratedTest(null);
                                 </span>
 
                                 <strong>
-                                    {selectedFile?.name ||
-                                        "Select a file"}
+                                    {selectedFile?.name || "Select a file"}
                                 </strong>
-
-                                {selectedFile && (
-                                    <span className="source-path">
-                                        {selectedFile.path}
-                                    </span>
-                                )}
                             </div>
 
-                            {/* Project testing actions */}
-                            {isMainJavaFile && (
-                                <div className="project-action-buttons">
-
-                                    <button
-                                        type="button"
-                                        className="generate-tests-btn"
-                                        onClick={handleGenerateTests}
-                                        disabled={isBusy}
-                                    >
-                                        {generatingTests
-                                            ? "Generating..."
-                                            : "Generate Tests"}
-                                    </button>
-
-                                    <button
-                                        type="button"
-                                        className="run-tests-btn"
-                                        onClick={handleRunTests}
-                                        disabled={isBusy}
-                                    >
-                                        {runningTests
-                                            ? "Running Maven..."
-                                            : "Run Tests"}
-                                    </button>
-
-                                    <button
-                                        type="button"
-                                        className="refine-tests-btn"
-                                        onClick={handleRefineTests}
-                                        disabled={isBusy}
-                                    >
-                                        {refiningTests
-                                            ? "Refining..."
-                                            : "Refine Tests"}
-                                    </button>
-
-                                </div>
+                            {selectedFile && (
+                                <span className="source-path">
+                                    {selectedFile.path}
+                                </span>
                             )}
+
+
+                            {selectedFile?.type === "java" &&
+                                selectedFile?.sourceSet === "main" && (
+                                    <div className="explorer-actions">
+
+                                        <button
+                                            type="button"
+                                            className="generate-tests-btn"
+                                            onClick={handleGenerateTests}
+                                            disabled={
+                                                generatingTests ||
+                                                readingFile ||
+                                                runningTests ||
+                                                refiningTests
+                                            }
+                                        >
+                                            {generatingTests
+                                                ? "Generating..."
+                                                : "Generate Tests"}
+                                        </button>
+
+                                        <button
+                                            type="button"
+                                            className="run-tests-btn"
+                                            onClick={handleRunTests}
+                                            disabled={
+                                                runningTests ||
+                                                generatingTests ||
+                                                refiningTests ||
+                                                readingFile
+                                            }
+                                        >
+                                            {runningTests
+                                                ? "Running..."
+                                                : "Run Tests"}
+                                        </button>
+
+                                        <button
+                                            type="button"
+                                            className="refine-tests-btn"
+                                            onClick={handleRefineTests}
+                                            disabled={
+                                                refiningTests ||
+                                                generatingTests ||
+                                                runningTests ||
+                                                readingFile
+                                            }
+                                        >
+                                            {refiningTests
+                                                ? "Refining..."
+                                                : "Refine Tests"}
+                                        </button>
+
+                                    </div>
+                                )}
 
                         </div>
 
-                        {/* Original source code */}
+
+                        {/* SELECTED FILE CONTENT */}
+
                         {readingFile ? (
                             <div className="explorer-loading">
                                 Reading file...
@@ -638,177 +801,94 @@ setGeneratedTest(null);
                             </div>
                         )}
 
-                        {/* Maven execution results */}
-                        {runResult && (
-                            <div className="test-results-panel">
 
-                                <h3>Test Execution Results</h3>
+                        {/* GENERATED OR REFINED TEST PREVIEW */}
 
-                                <div className={`test-status ${
-                                    runResult.build?.passed
-                                        ? "test-status-success"
-                                        : "test-status-failure"
-                                }`}>
-                                    {runResult.build?.passed
-                                        ? "Maven build successful"
-                                        : "Maven build failed"}
-                                </div>
-
-                                <div className="test-result-summary">
-                                    <p>
-                                        <strong>Exit code:</strong>{" "}
-                                        {runResult.build?.exitCode ?? "N/A"}
-                                    </p>
-
-                                    {testSummary && (
-                                        <p>
-                                            <strong>JUnit:</strong>{" "}
-                                            {testSummary}
-                                        </p>
-                                    )}
-                                </div>
-
-                                {runResult.coverageWarning && (
-                                    <p className="coverage-warning">
-                                        {runResult.coverageWarning}
-                                    </p>
-                                )}
-
-                                {selectedClassMetrics && (
-                                    <>
-                                        <h4>
-                                            JaCoCo Coverage — Selected Class
-                                        </h4>
-
-                                        <div className="coverage-grid">
-                                            {coverageCards.map(item => (
-                                                <div
-                                                    className="coverage-card"
-                                                    key={item.label}
-                                                >
-                                                    <span className="coverage-label">
-                                                        {item.label}
-                                                    </span>
-
-                                                    <strong className="coverage-value">
-                                                        {item.metric?.percentage == null
-                                                            ? "N/A"
-                                                            : `${item.metric.percentage}%`}
-                                                    </strong>
-
-                                                    <span className="coverage-detail">
-                                                        {item.metric
-                                                            ? `${item.metric.covered} covered / ${item.metric.total} total`
-                                                            : "Not measured"}
-                                                    </span>
-                                                </div>
-                                            ))}
-                                        </div>
-
-                                        {runResult.coverage?.targetClass && (
-                                            <p className="coverage-class-name">
-                                                Class:{" "}
-                                                {runResult.coverage.targetClass.name}
-                                            </p>
-                                        )}
-                                    </>
-                                )}
-
-                                {runResult.coverage?.targetClass?.uncoveredLines?.length > 0 && (
-                                    <div className="uncovered-lines">
-                                        <h4>Uncovered Source Lines</h4>
-
-                                        <ul>
-                                            {runResult.coverage.targetClass.uncoveredLines.map(
-                                                line => (
-                                                    <li key={line.line}>
-                                                        Line {line.line}:{" "}
-                                                        {line.missedInstructions} missed instructions,{" "}
-                                                        {line.missedBranches} missed branches
-                                                    </li>
-                                                )
-                                            )}
-                                        </ul>
-                                    </div>
-                                )}
-
-                                <details className="test-output-details">
-                                    <summary>View Maven output</summary>
-
-                                    <pre>
-                                        {runResult.output || "No standard output."}
-                                        {runResult.errorOutput
-                                            ? `\n${runResult.errorOutput}`
-                                            : ""}
-                                    </pre>
-                                </details>
-
-                            </div>
-                        )}
-
-                        {/* Initial generated test code */}
-                        {generatedTest && (
+                        {testPreview && (
                             <div className="generated-test-panel">
 
                                 <div className="generated-test-header">
+
                                     <div>
                                         <h3>
-                                            Generated JUnit 5 Tests
+                                            {testPreview.type === "refined"
+                                                ? "Refined JUnit 5 Tests"
+                                                : "Generated JUnit 5 Tests"}
                                         </h3>
 
                                         <p>
-                                            File: {generatedTest.testFileName}
+                                            File:{" "}
+                                            {testPreview.testFilePath ||
+                                                testPreview.testClassName ||
+                                                "Test file"}
                                         </p>
 
-                                        <p>
-                                            Model: {generatedTest.model}
-                                        </p>
+                                        {testPreview.model && (
+                                            <p>
+                                                Model: {testPreview.model}
+                                            </p>
+                                        )}
+
+                                        {testPreview.validation && (
+                                            <p>
+                                                Validation:{" "}
+                                                {testPreview.validation.passed
+                                                    ? "Passed"
+                                                    : "Not confirmed"}
+                                            </p>
+                                        )}
                                     </div>
+
                                 </div>
 
+
                                 <pre className="source-code generated-test-code">
-                                    <code>
-                                        {generatedTest.generatedTestCode}
-                                    </code>
+                                    <code>{testPreview.code}</code>
                                 </pre>
 
+
                                 <div className="generated-test-actions">
+
                                     <button
                                         type="button"
                                         className="generate-tests-btn"
-                                        onClick={() =>
-                                            handleSaveGeneratedTests(false)
-                                        }
-                                        disabled={isBusy}
+                                        onClick={() => handleSaveTests(false)}
+                                        disabled={savingTests}
                                     >
                                         {savingTests
                                             ? "Saving..."
-                                            : "Save Generated Tests"}
+                                            : testPreview.type === "refined"
+                                                ? "Save Refined Tests"
+                                                : "Save Generated Tests"}
                                     </button>
+
                                 </div>
 
+
                                 {saveMessage && (
-                                    <p className="save-success-message">
+                                    <p className="save-message">
                                         {saveMessage}
                                     </p>
                                 )}
 
+
                                 {saveConflict && (
                                     <div className="save-conflict-panel">
+
                                         <p>
-                                            This test file already exists.
+                                            A test file already exists.
                                             Do you want to replace it?
                                         </p>
 
                                         <button
                                             type="button"
                                             className="generate-tests-btn"
-                                            onClick={() =>
-                                                handleSaveGeneratedTests(true)
-                                            }
-                                            disabled={isBusy}
+                                            onClick={() => handleSaveTests(true)}
+                                            disabled={savingTests}
                                         >
-                                            Overwrite Existing Test
+                                            {savingTests
+                                                ? "Saving..."
+                                                : "Overwrite Existing Test"}
                                         </button>
 
                                         <button
@@ -817,155 +897,192 @@ setGeneratedTest(null);
                                                 setSaveConflict(false);
                                                 setSaveMessage("");
                                             }}
-                                            disabled={isBusy}
+                                            disabled={savingTests}
                                         >
                                             Cancel
                                         </button>
+
                                     </div>
                                 )}
 
                             </div>
                         )}
 
-                        {/* Coverage-guided refinement results */}
-                        {refinementResult && (
-                            <div className="refinement-panel">
 
-                                <h3>
-                                    Coverage-Guided Refinement
-                                </h3>
+                        {/* MAVEN TEST RESULTS */}
+
+                        {testResults && (
+                            <div className="test-results-panel">
+
+                                <h3>Test Execution Results</h3>
+
+                                <p>
+                                    Status:{" "}
+                                    <strong>
+                                        {testResults.passed
+                                            ? "PASSED"
+                                            : "FAILED"}
+                                    </strong>
+                                </p>
+
+                                <p>
+                                    Exit code: {testResults.exitCode}
+                                </p>
+
+                                {testResults.timedOut && (
+                                    <p>
+                                        Maven execution timed out.
+                                    </p>
+                                )}
+
+                                {testResults.outputExceeded && (
+                                    <p>
+                                        Maven output exceeded the configured limit.
+                                    </p>
+                                )}
+
+                                {testResults.coverageWarning && (
+                                    <p>
+                                        {testResults.coverageWarning}
+                                    </p>
+                                )}
+
+
+                                {testResults.coverage && (
+                                    <div className="coverage-panel">
+
+                                        <h4>JaCoCo Coverage</h4>
+
+                                        {testResults.coverage.selectedClass && (
+                                            <p>
+                                                Selected class:{" "}
+                                                {testResults.coverage.selectedClass.name}
+                                            </p>
+                                        )}
+
+                                        <div className="coverage-grid">
+
+                                            {renderCoverageMetric(
+                                                "Instructions",
+                                                getMetric(
+                                                    testResults.coverage,
+                                                    "instructions"
+                                                )
+                                            )}
+
+                                            {renderCoverageMetric(
+                                                "Branches",
+                                                getMetric(
+                                                    testResults.coverage,
+                                                    "branches"
+                                                )
+                                            )}
+
+                                            {renderCoverageMetric(
+                                                "Lines",
+                                                getMetric(
+                                                    testResults.coverage,
+                                                    "lines"
+                                                )
+                                            )}
+
+                                            {renderCoverageMetric(
+                                                "Methods",
+                                                getMetric(
+                                                    testResults.coverage,
+                                                    "methods"
+                                                )
+                                            )}
+
+                                        </div>
+
+                                    </div>
+                                )}
+
+
+                                <h4>Maven Output</h4>
+
+                                <pre className="test-output">
+                                    {testResults.output || "No Maven output."}
+                                </pre>
+
+                                {testResults.errorOutput && (
+                                    <>
+                                        <h4>Error Output</h4>
+
+                                        <pre className="test-output">
+                                            {testResults.errorOutput}
+                                        </pre>
+                                    </>
+                                )}
+
+                            </div>
+                        )}
+
+
+                        {/* REFINEMENT RESULT */}
+
+                        {refinementResult && (
+                            <div className="refinement-result-panel">
+
+                                <h3>Test Refinement</h3>
 
                                 <p>
                                     {refinementResult.message}
                                 </p>
 
-                                {!refinementResult.refinementNeeded ? (
-                                    <div className="refinement-no-change">
-                                        All measured application methods are
-                                        covered. Additional test generation
-                                        was not necessary.
-                                    </div>
-                                ) : (
+                                {refinementResult.refinementNeeded === false && (
+                                    <p>
+                                        No additional tests are required
+                                        based on the reported coverage.
+                                    </p>
+                                )}
+
+                                {refinementResult.refinementPlan && (
                                     <>
-                                        <p>
-                                            <strong>Model:</strong>{" "}
-                                            {refinementResult.model}
-                                        </p>
+                                        <h4>Refinement Plan</h4>
 
-                                        <p>
-                                            <strong>Target file:</strong>{" "}
-                                            {refinementResult.testFilePath}
-                                        </p>
-
-                                        <h4>Coverage Before Refinement</h4>
-
-                                        <div className="coverage-grid">
-                                            {refinementCoverageCards.map(item => (
-                                                <div
-                                                    className="coverage-card"
-                                                    key={item.label}
-                                                >
-                                                    <span className="coverage-label">
-                                                        {item.label}
-                                                    </span>
-
-                                                    <strong className="coverage-value">
-                                                        {item.metric?.percentage == null
-                                                            ? "N/A"
-                                                            : `${item.metric.percentage}%`}
-                                                    </strong>
-
-                                                    <span className="coverage-detail">
-                                                        {item.metric
-                                                            ? `${item.metric.covered} covered / ${item.metric.total} total`
-                                                            : "Not measured"}
-                                                    </span>
-                                                </div>
-                                            ))}
-                                        </div>
-
-                                        {refinementResult.uncoveredMethods?.length > 0 && (
-                                            <div className="uncovered-lines">
-                                                <h4>
-                                                    Methods Requiring Better Coverage
-                                                </h4>
-
-                                                {refinementResult.uncoveredMethods.map(
-                                                    method => (
-                                                        <p key={`${method.name}-${method.descriptor}`}>
-                                                            <strong>
-                                                                {method.name}
-                                                            </strong>
-                                                            {" "}— Instruction coverage:{" "}
-                                                            {method.metrics.instructions?.percentage ?? "N/A"}%
-                                                            {" "}— Branch coverage:{" "}
-                                                            {method.metrics.branches?.percentage ?? "N/A"}%
-                                                        </p>
-                                                    )
-                                                )}
-                                            </div>
-                                        )}
-
-                                        <h4>Refined JUnit 5 Test Preview</h4>
-
-                                        <pre className="source-code generated-test-code">
-                                            <code>
-                                                {refinementResult.refinedTestCode}
-                                            </code>
+                                        <pre className="test-output">
+                                            {refinementResult.refinementPlan}
                                         </pre>
+                                    </>
+                                )}
 
-                                        <div className="refinement-actions">
-                                            <button
-                                                type="button"
-                                                className="save-refined-btn"
-                                                onClick={() =>
-                                                    handleSaveRefinedTests(false)
-                                                }
-                                                disabled={isBusy}
-                                            >
-                                                {savingRefinedTests
-                                                    ? "Saving..."
-                                                    : "Save Refined Tests"}
-                                            </button>
-                                        </div>
+                                {refinementResult.planReview && (
+                                    <>
+                                        <h4>Plan Review</h4>
 
-                                        {refinedSaveMessage && (
-                                            <p className="save-success-message">
-                                                {refinedSaveMessage}
-                                            </p>
-                                        )}
+                                        <pre className="test-output">
+                                            {refinementResult.planReview}
+                                        </pre>
+                                    </>
+                                )}
 
-                                        {refinedSaveConflict && (
-                                            <div className="save-conflict-panel">
-                                                <p>
-                                                    A test file already exists.
-                                                    Do you want to replace it
-                                                    with the refined version?
-                                                </p>
+                                {refinementResult.uncoveredMethods?.length > 0 && (
+                                    <>
+                                        <h4>Uncovered Methods</h4>
 
-                                                <button
-                                                    type="button"
-                                                    className="save-refined-btn"
-                                                    onClick={() =>
-                                                        handleSaveRefinedTests(true)
-                                                    }
-                                                    disabled={isBusy}
-                                                >
-                                                    Overwrite with Refined Tests
-                                                </button>
+                                        <ul>
+                                            {refinementResult.uncoveredMethods.map(
+                                                (method, index) => (
+                                                    <li key={`${method.name}-${index}`}>
+                                                        {method.name}
+                                                    </li>
+                                                )
+                                            )}
+                                        </ul>
+                                    </>
+                                )}
 
-                                                <button
-                                                    type="button"
-                                                    onClick={() => {
-                                                        setRefinedSaveConflict(false);
-                                                        setRefinedSaveMessage("");
-                                                    }}
-                                                    disabled={isBusy}
-                                                >
-                                                    Cancel
-                                                </button>
-                                            </div>
-                                        )}
+                                {refinementResult.uncoveredLines?.length > 0 && (
+                                    <>
+                                        <h4>Uncovered Lines</h4>
+
+                                        <p>
+                                            {refinementResult.uncoveredLines
+                                                .map(item => item.line)
+                                                .join(", ")}
+                                        </p>
                                     </>
                                 )}
 

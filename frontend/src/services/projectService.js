@@ -2,33 +2,53 @@
 import axios from "axios";
 
 const API = axios.create({
-    baseURL: import.meta.env.VITE_API_BASE_URL,
-    timeout: 30000
+    baseURL:
+        import.meta.env.VITE_API_BASE_URL ||
+        "http://localhost:5000/api",
+    timeout: 30000,
+    headers: {
+        "Content-Type": "application/json"
+    }
 });
 
-// Retrieve all projects
+// ------------------------------------------
+// PROJECT MANAGEMENT
+// ------------------------------------------
+
 export const getProjects = async () => {
     const response = await API.get("/projects");
     return response.data;
 };
 
-// Create a new project
+export const getProjectById = async (projectId) => {
+    const response = await API.get(`/projects/${projectId}`);
+    return response.data;
+};
+
 export const createProject = async (projectData) => {
     const response = await API.post("/projects", projectData);
     return response.data;
 };
 
-// Import a Java Maven project
 export const importProject = async (formData) => {
     const response = await API.post(
         "/projects/import",
-        formData
+        formData,
+        {
+            headers: {
+                "Content-Type": "multipart/form-data"
+            },
+            timeout: 120000
+        }
     );
 
     return response.data;
 };
 
-// Retrieve files from an imported project
+// ------------------------------------------
+// PROJECT FILES
+// ------------------------------------------
+
 export const getProjectFiles = async (projectId) => {
     const response = await API.get(
         `/projects/${projectId}/files`
@@ -37,7 +57,6 @@ export const getProjectFiles = async (projectId) => {
     return response.data;
 };
 
-// Retrieve the content of a selected file
 export const getProjectFileContent = async (
     projectId,
     filePath
@@ -54,20 +73,31 @@ export const getProjectFileContent = async (
     return response.data;
 };
 
-// Generate JUnit 5 tests
-export const generateTests = async (projectId, filePath) => {
+// ------------------------------------------
+// AI TEST GENERATION
+// ------------------------------------------
+
+export const generateTests = async (
+    projectId,
+    filePath
+) => {
     const response = await API.post(
         `/projects/${projectId}/generate-tests`,
-        { filePath },
         {
-            timeout: 210000
+            filePath
+        },
+        {
+            timeout: 600000
         }
     );
 
     return response.data;
 };
 
-// Save generated or refined JUnit tests
+// ------------------------------------------
+// SAVE GENERATED OR REFINED TESTS
+// ------------------------------------------
+
 export const saveGeneratedTests = async (
     projectId,
     filePath,
@@ -80,35 +110,55 @@ export const saveGeneratedTests = async (
             filePath,
             generatedTestCode,
             overwrite
+        },
+        {
+            timeout: 30000
         }
     );
 
     return response.data;
 };
 
-// Execute Maven tests and retrieve JaCoCo coverage
-export const runTests = async (projectId, filePath) => {
+// ------------------------------------------
+// MAVEN TEST EXECUTION AND JACOCO
+// ------------------------------------------
+
+export const runTests = async (
+    projectId,
+    filePath = null
+) => {
     const response = await API.post(
         `/projects/${projectId}/run-tests`,
-        { filePath },
         {
-            timeout: 210000
+            filePath
+        },
+        {
+            timeout: 240000
         }
     );
 
     return response.data;
 };
 
-// Generate coverage-guided refined JUnit tests
-export const refineTests = async (projectId, filePath) => {
+// ------------------------------------------
+// COVERAGE-GUIDED TEST REFINEMENT
+// ------------------------------------------
+
+export const refineTests = async (
+    projectId,
+    filePath
+) => {
     const response = await API.post(
         `/projects/${projectId}/refine-tests`,
-        { filePath },
         {
-            // Refinement runs Maven first, then calls Ollama.
-            timeout: 390000
+            filePath
+        },
+        {
+            timeout: 600000
         }
     );
 
     return response.data;
 };
+
+export default API;

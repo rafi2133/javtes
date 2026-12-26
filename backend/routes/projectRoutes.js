@@ -1,3 +1,6 @@
+// ==========================================
+// IMPORTS
+// ==========================================
 
 import express from "express";
 import mongoose from "mongoose";
@@ -8,15 +11,19 @@ import { spawn } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import os from "node:os";
-
-import Project from "../models/Project.js";
 import axios from "axios";
 
-const router = express.Router();
+import Project from "../models/Project.js";
+import {
+    repairUnqualifiedNonStaticInvocations
+} from "../utils/javaMethodInvocationRepair.js";
+
 
 // ==========================================
-// 1. WORKSPACE CONFIGURATION
+// ROUTER AND WORKSPACE CONFIGURATION
 // ==========================================
+
+const router = express.Router();
 
 const currentFile = fileURLToPath(import.meta.url);
 const currentDirectory = path.dirname(currentFile);
@@ -26,19 +33,31 @@ const WORKSPACE_DIR = path.resolve(
     "../../workspace"
 );
 
+const MAX_ZIP_SIZE = 20 * 1024 * 1024;
+const MAX_EXTRACTED_SIZE = 50 * 1024 * 1024;
+const MAX_ZIP_ENTRIES = 1000;
+const MAX_SOURCE_FILE_SIZE = 200 * 1024;
+const MAX_OUTPUT_SIZE = 2 * 1024 * 1024;
+const MAX_SUREFIRE_REPORT_SIZE = 256 * 1024;
+const MAX_REPAIR_REPORT_CHARS = 16000;
+const MAVEN_TIMEOUT = 180000;
+
+
 // ==========================================
-// 2. MULTER UPLOAD CONFIGURATION
+// MULTER CONFIGURATION
 // ==========================================
+
+const storage = multer.memoryStorage();
 
 const upload = multer({
-    storage: multer.memoryStorage(),
-
+    storage,
     limits: {
-        fileSize: 20 * 1024 * 1024
+        fileSize: MAX_ZIP_SIZE
     },
-
     fileFilter: (req, file, callback) => {
-        if (!file.originalname.toLowerCase().endsWith(".zip")) {
+        const extension = path.extname(file.originalname).toLowerCase();
+
+        if (extension !== ".zip") {
             return callback(
                 new Error("Only ZIP files are allowed.")
             );
@@ -48,719 +67,766 @@ const upload = multer({
     }
 });
 
-// Handle upload errors
-const uploadProjectZip = (req, res, next) => {
-    upload.single("projectZip")(req, res, (error) => {
-        if (error) {
-            return res.status(400).json({
-                success: false,
-                message: error.message
-            });
-        }
+const uploadProjectZip = upload.single("file");
 
-        next();
-    });
-};
 
 // ==========================================
-// 3. HELPER FUNCTIONS
+// GENERAL VALIDATION HELPERS
 // ==========================================
 
-// Normalize and validate ZIP entry paths
+function isValidObjectId(id) {
+    return mongoose.Types.ObjectId.isValid(id);
+}
+
+
+function isValidJavaClassName(className) {
+    return /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(className);
+}
+
+
 function normalizeEntryName(entryName) {
+    if (typeof entryName !== "string" || !entryName.trim()) {
+        throw new Error("Invalid ZIP entry path.");
+    }
+
     const normalized = entryName.replace(/\\/g, "/");
 
     if (
-        !normalized ||
         normalized.startsWith("/") ||
-        /^[a-zA-Z]:/.test(normalized) ||
+        /^[A-Za-z]:/.test(normalized) ||
         normalized.includes("\0")
     ) {
-        throw new Error("Invalid file path.");
+        throw new Error("Unsafe ZIP entry path detected.");
     }
 
     const segments = normalized.split("/");
 
     if (segments.some(segment => segment === "..")) {
-        throw new Error("Unsafe file path detected.");
+        throw new Error("ZIP entry contains an unsafe parent directory.");
     }
 
-    return segments
-        .filter(segment => segment && segment !== ".")
-        .join("/");
+    const safeSegments = segments.filter(
+        segment => segment !== "." && segment !== ""
+    );
+
+    return safeSegments.join("/");
 }
 
 
-// Safely resolve a file destination
-function getSafeDestination(root, relativePath) {
-    if (!relativePath) {
-        throw new Error("File path cannot be empty.");
+function getSafeDestination(rootDirectory, relativePath) {
+    const normalizedRelativePath = normalizeEntryName(relativePath);
+
+    if (!normalizedRelativePath) {
+        throw new Error("Invalid destination path.");
     }
 
-    const destination = path.resolve(
-        root,
-        ...relativePath.split("/")
+    const resolvedRoot = path.resolve(rootDirectory);
+    const resolvedDestination = path.resolve(
+        resolvedRoot,
+        normalizedRelativePath
     );
 
-    const relative = path.relative(root, destination);
+    const relative = path.relative(
+        resolvedRoot,
+        resolvedDestination
+    );
 
     if (
-        !relative ||
-        relative === ".." ||
-        relative.startsWith(`..${path.sep}`) ||
+        relative.startsWith("..") ||
         path.isAbsolute(relative)
     ) {
-        throw new Error("Unsafe destination path.");
+        throw new Error("Path traversal attempt detected.");
     }
 
-    return destination;
+    return resolvedDestination;
 }
 
 
-// Resolve an imported project directory
-function resolveImportedProject(project) {
-    if (
-        project.sourceType !== "uploaded" ||
-        !project.workspacePath
-    ) {
-        throw new Error(
-            "This project has no imported source files."
-        );
+function isPathInsideDirectory(directory, targetPath) {
+    const resolvedDirectory = path.resolve(directory);
+    const resolvedTarget = path.resolve(targetPath);
+
+    const relative = path.relative(
+        resolvedDirectory,
+        resolvedTarget
+    );
+
+    return (
+        relative === "" ||
+        (
+            !relative.startsWith("..") &&
+            !path.isAbsolute(relative)
+        )
+    );
+}
+
+
+// ==========================================
+// PROJECT WORKSPACE HELPERS
+// ==========================================
+
+async function resolveImportedProject(project) {
+    if (!project || !project._id) {
+        throw new Error("Project not found.");
     }
 
-    const workspaceDirectory = path.resolve(
+    if (project.sourceType !== "uploaded") {
+        throw new Error("This project does not contain an uploaded source project.");
+    }
+
+    const projectDirectory = path.resolve(
         WORKSPACE_DIR,
-        project.workspacePath
+        String(project._id)
     );
 
-    const workspaceRelative = path.relative(
-        WORKSPACE_DIR,
-        workspaceDirectory
-    );
-
-    if (
-        !workspaceRelative ||
-        workspaceRelative.startsWith("..") ||
-        path.isAbsolute(workspaceRelative)
-    ) {
-        throw new Error("Invalid project workspace.");
+    if (!isPathInsideDirectory(WORKSPACE_DIR, projectDirectory)) {
+        throw new Error("Invalid project workspace location.");
     }
 
     const projectRoot = path.resolve(
-        workspaceDirectory,
+        projectDirectory,
         project.projectRoot || "."
     );
 
-    const rootRelative = path.relative(
-        workspaceDirectory,
-        projectRoot
-    );
-
-    if (
-        rootRelative === ".." ||
-        rootRelative.startsWith(`..${path.sep}`) ||
-        path.isAbsolute(rootRelative)
-    ) {
-        throw new Error("Invalid project root.");
+    if (!isPathInsideDirectory(projectDirectory, projectRoot)) {
+        throw new Error("Invalid project root location.");
     }
 
-    return projectRoot;
+    const rootStats = await fs.stat(projectRoot).catch(() => null);
+
+    if (!rootStats || !rootStats.isDirectory()) {
+        throw new Error("Project source directory does not exist.");
+    }
+
+    return {
+        projectDirectory,
+        projectRoot
+    };
 }
 
 
-// Recursively find Java source files
 async function collectJavaFiles(directory, projectRoot) {
     const results = [];
 
-    let entries;
-
-    try {
-        entries = await fs.readdir(directory, {
-            withFileTypes: true
-        });
-    } catch (error) {
-        if (error.code === "ENOENT") {
-            return results;
-        }
-
-        throw error;
-    }
-
-    for (const entry of entries) {
-        // Ignore symbolic links
-        if (entry.isSymbolicLink()) {
-            continue;
-        }
-
-        const fullPath = path.join(
-            directory,
-            entry.name
+    async function walk(currentDirectory) {
+        const entries = await fs.readdir(
+            currentDirectory,
+            { withFileTypes: true }
         );
 
-        if (entry.isDirectory()) {
-            const nestedFiles = await collectJavaFiles(
-                fullPath,
-                projectRoot
+        for (const entry of entries) {
+            const fullPath = path.join(
+                currentDirectory,
+                entry.name
             );
 
-            results.push(...nestedFiles);
-        } else if (
-            entry.isFile() &&
-            entry.name.endsWith(".java")
-        ) {
-            const relativePath = path.relative(
-                projectRoot,
-                fullPath
-            ).split(path.sep).join("/");
+            if (entry.isSymbolicLink()) {
+                continue;
+            }
 
-            results.push({
-                name: entry.name,
-                path: relativePath,
-                type: "java"
-            });
+            if (entry.isDirectory()) {
+                await walk(fullPath);
+                continue;
+            }
+
+            if (
+                entry.isFile() &&
+                entry.name.toLowerCase().endsWith(".java")
+            ) {
+                const relativePath = path.relative(
+                    projectRoot,
+                    fullPath
+                ).replace(/\\/g, "/");
+
+                results.push({
+                    name: entry.name,
+                    path: relativePath,
+                    fullPath
+                });
+            }
         }
     }
+
+    await walk(directory);
 
     return results;
 }
 
 
+async function verifyRegularFile(rootDirectory, relativePath) {
+    const fullPath = getSafeDestination(
+        rootDirectory,
+        relativePath
+    );
 
-// Execute Maven tests with a time limit and bounded output.
+    const stats = await fs.lstat(fullPath).catch(() => null);
 
-function runMavenTests(projectRoot, testClassName = null) {
-    return new Promise((resolve, reject) => {
-        const isWindows = process.platform === "win32";
+    if (!stats || !stats.isFile() || stats.isSymbolicLink()) {
+        throw new Error("The requested file does not exist or is not a regular file.");
+    }
 
-        // Validate the optional test class name.
-        // Only allow a simple Java class identifier.
-        if (
-            testClassName !== null &&
-            (
-                typeof testClassName !== "string" ||
-                !/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(testClassName)
-            )
-        ) {
-            return reject(
-                new Error("Invalid Maven test class name.")
-            );
+    return {
+        fullPath,
+        stats
+    };
+}
+
+
+// ==========================================
+// MAVEN TEST EXECUTION
+// ==========================================
+
+async function runMavenTests(projectRoot, testClassName = null) {
+    if (testClassName !== null) {
+        if (!isValidJavaClassName(testClassName)) {
+            throw new Error("Invalid test class name.");
         }
+    }
 
-        // Build fixed Maven arguments.
-        // Targeted execution uses Surefire's -Dtest option.
-        const mavenArgs = [
-            "-B",
-            "-Dstyle.color=never",
-            ...(testClassName
-                ? [`-Dtest=${testClassName}`]
-                : []),
-            "clean",
-            "test"
-        ];
+    const pomPath = path.join(projectRoot, "pom.xml");
 
-        // Use a fixed command. Never accept shell arguments
-        // directly from an HTTP request.
-        const command = isWindows ? "cmd.exe" : "mvn";
+    const pomStats = await fs.stat(pomPath).catch(() => null);
 
-        const args = isWindows
-            ? [
-                "/d",
-                "/s",
-                "/c",
-                `mvn ${mavenArgs.join(" ")}`
-            ]
-            : mavenArgs;
+    if (!pomStats || !pomStats.isFile()) {
+        throw new Error("Maven pom.xml was not found.");
+    }
 
-        const child = spawn(command, args, {
-            cwd: projectRoot,
-            shell: false,
-            windowsHide: true
-        });
+    const commandArguments = [
+        "-B",
+        "-Dstyle.color=never"
+    ];
+
+    if (testClassName) {
+        commandArguments.push(`-Dtest=${testClassName}`);
+    }
+
+    commandArguments.push("clean", "test");
+
+    return new Promise((resolve, reject) => {
+        let child;
 
         let stdout = "";
         let stderr = "";
-        let outputBytes = 0;
+
+        let finished = false;
         let timedOut = false;
-        let outputLimitExceeded = false;
+        let outputExceeded = false;
 
-        const maxOutputBytes = 2 * 1024 * 1024;
-        const timeoutMs = 180000;
+        const appendOutput = (current, chunk) => {
+            const updated = current + chunk.toString();
 
-        // Stop the complete process tree on Windows.
-        function stopProcess() {
-            if (!child.pid) {
+            if (updated.length > MAX_OUTPUT_SIZE) {
+                outputExceeded = true;
+
+                return updated.slice(
+                    updated.length - MAX_OUTPUT_SIZE
+                );
+            }
+
+            return updated;
+        };
+
+        const finish = result => {
+            if (finished) {
                 return;
             }
 
-            if (isWindows) {
+            finished = true;
+
+            clearTimeout(timeout);
+
+            resolve({
+                ...result,
+                timedOut,
+                outputExceeded
+            });
+        };
+
+        const timeout = setTimeout(() => {
+            timedOut = true;
+
+            if (process.platform === "win32" && child?.pid) {
                 const killer = spawn(
                     "taskkill",
-                    ["/PID", String(child.pid), "/T", "/F"],
-                    {
-                        windowsHide: true,
-                        stdio: "ignore"
-                    }
+                    ["/pid", String(child.pid), "/T", "/F"],
+                    { windowsHide: true }
                 );
 
                 killer.on("error", () => { });
-                killer.unref();
+            } else if (child?.pid) {
+                child.kill("SIGKILL");
+            }
+        }, MAVEN_TIMEOUT);
+
+        try {
+            if (process.platform === "win32") {
+                const command = [
+                    "mvn",
+                    ...commandArguments
+                ].join(" ");
+
+                child = spawn(
+                    "cmd.exe",
+                    ["/d", "/c", command],
+                    {
+                        cwd: projectRoot,
+                        windowsHide: true,
+                        shell: false
+                    }
+                );
             } else {
-                child.kill("SIGTERM");
-            }
-        }
-
-        function collectOutput(target, chunk) {
-            const value = chunk.toString("utf8");
-
-            outputBytes += Buffer.byteLength(value, "utf8");
-
-            if (outputBytes > maxOutputBytes) {
-                outputLimitExceeded = true;
-                stopProcess();
-                return;
-            }
-
-            if (target === "stdout") {
-                stdout += value;
-            } else {
-                stderr += value;
-            }
-        }
-
-        child.stdout.on("data", chunk => {
-            collectOutput("stdout", chunk);
-        });
-
-        child.stderr.on("data", chunk => {
-            collectOutput("stderr", chunk);
-        });
-
-        const timer = setTimeout(() => {
-            timedOut = true;
-            stopProcess();
-        }, timeoutMs);
-
-        child.once("error", error => {
-            clearTimeout(timer);
-            reject(error);
-        });
-
-        child.once("close", (exitCode, signal) => {
-            clearTimeout(timer);
-
-            if (timedOut) {
-                return reject(
-                    Object.assign(
-                        new Error(
-                            "Maven execution exceeded the 180-second limit."
-                        ),
-                        { code: "MAVEN_TIMEOUT" }
-                    )
+                child = spawn(
+                    "mvn",
+                    commandArguments,
+                    {
+                        cwd: projectRoot,
+                        windowsHide: true,
+                        shell: false
+                    }
                 );
             }
 
-            if (outputLimitExceeded) {
-                return reject(
-                    Object.assign(
-                        new Error(
-                            "Maven output exceeded the 2 MB limit."
-                        ),
-                        { code: "MAVEN_OUTPUT_LIMIT" }
-                    )
-                );
-            }
-
-            resolve({
-                exitCode,
-                signal,
-                stdout,
-                stderr
+            child.stdout.on("data", chunk => {
+                stdout = appendOutput(stdout, chunk);
             });
-        });
+
+            child.stderr.on("data", chunk => {
+                stderr = appendOutput(stderr, chunk);
+            });
+
+            child.on("error", error => {
+                finish({
+                    passed: false,
+                    exitCode: -1,
+                    stdout,
+                    stderr: stderr + "\n" + error.message,
+                    error: error.message
+                });
+            });
+
+            child.on("close", exitCode => {
+                finish({
+                    passed: exitCode === 0 && !timedOut,
+                    exitCode: timedOut ? -1 : exitCode,
+                    stdout,
+                    stderr
+                });
+            });
+        } catch (error) {
+            finish({
+                passed: false,
+                exitCode: -1,
+                stdout,
+                stderr: error.message,
+                error: error.message
+            });
+        }
     });
 }
 
+
+async function readSurefireFailureDiagnostics(projectRoot, testClassName) {
+    const reportsDirectory = path.join(
+        projectRoot,
+        "target",
+        "surefire-reports"
+    );
+
+    const reportEntries = await fs.readdir(
+        reportsDirectory,
+        { withFileTypes: true }
+    ).catch(error => {
+        if (error.code === "ENOENT") {
+            return [];
+        }
+
+        throw error;
+    });
+
+    const matchingReports = reportEntries
+        .filter(entry => {
+            if (!entry.isFile()) {
+                return false;
+            }
+
+            const isTextReport = entry.name.endsWith(".txt");
+            const isXmlReport =
+                entry.name.startsWith("TEST-") &&
+                entry.name.endsWith(".xml");
+
+            if (!isTextReport && !isXmlReport) {
+                return false;
+            }
+
+            const reportClassName = isXmlReport
+                ? entry.name.slice(5, -4)
+                : entry.name.slice(0, -4);
+
+            return (
+                reportClassName === testClassName ||
+                reportClassName.endsWith(`.${testClassName}`)
+            );
+        })
+        .sort((left, right) => {
+            const leftIsText = left.name.endsWith(".txt");
+            const rightIsText = right.name.endsWith(".txt");
+
+            return Number(rightIsText) - Number(leftIsText);
+        });
+
+    const sections = [];
+    let remainingCharacters = MAX_REPAIR_REPORT_CHARS;
+
+    for (const entry of matchingReports) {
+        if (remainingCharacters <= 0) {
+            break;
+        }
+
+        const reportPath = path.join(reportsDirectory, entry.name);
+        const reportStats = await fs.stat(reportPath);
+
+        if (!reportStats.isFile()) {
+            continue;
+        }
+
+        const bytesToRead = Math.min(
+            reportStats.size,
+            MAX_SUREFIRE_REPORT_SIZE
+        );
+        const reportHandle = await fs.open(reportPath, "r");
+        let reportContent;
+
+        try {
+            const reportBuffer = Buffer.alloc(bytesToRead);
+            await reportHandle.read(
+                reportBuffer,
+                0,
+                reportBuffer.length,
+                0
+            );
+            reportContent = reportBuffer.toString("utf8");
+        } finally {
+            await reportHandle.close();
+        }
+
+        if (entry.name.endsWith(".xml")) {
+            const failedTestCases = [
+                ...reportContent.matchAll(
+                    /<testcase\b[^>]*>[\s\S]*?<\/testcase>/g
+                )
+            ]
+                .map(match => match[0])
+                .filter(testCase =>
+                    /<(?:failure|error)\b/.test(testCase)
+                );
+
+            reportContent = failedTestCases
+                .join("\n")
+                .replace(/&lt;/g, "<")
+                .replace(/&gt;/g, ">")
+                .replace(/&quot;/g, "\"")
+                .replace(/&apos;/g, "'")
+                .replace(/&amp;/g, "&");
+        }
+
+        if (!reportContent.trim()) {
+            continue;
+        }
+
+        const section = `--- ${entry.name} ---\n${reportContent}`
+            .slice(0, remainingCharacters);
+
+        sections.push(section);
+        remainingCharacters -= section.length;
+    }
+
+    return sections.join("\n\n");
+}
+
+
+// ==========================================
+// TEMPORARY GENERATED TEST VALIDATION
+// ==========================================
 
 async function validateGeneratedTests(
     projectRoot,
     testRelativePath,
     generatedTestCode
 ) {
-    const validationDirectory = await fs.mkdtemp(
+    const temporaryDirectory = await fs.mkdtemp(
         path.join(os.tmpdir(), "javtes-validation-")
     );
 
     try {
-        // Copy the project into a temporary directory.
-        // Exclude build output and unnecessary dependency folders.
-        await fs.cp(projectRoot, validationDirectory, {
-            recursive: true,
-            filter: (source) => {
-                const relativePath = path.relative(projectRoot, source);
+        const temporaryProjectRoot = path.join(
+            temporaryDirectory,
+            "project"
+        );
 
-                if (!relativePath) {
-                    return true;
+        await fs.cp(
+            projectRoot,
+            temporaryProjectRoot,
+            {
+                recursive: true,
+                filter: sourcePath => {
+                    const relativePath = path.relative(
+                        projectRoot,
+                        sourcePath
+                    );
+
+                    if (!relativePath) {
+                        return true;
+                    }
+
+                    const segments = relativePath
+                        .split(path.sep)
+                        .map(segment => segment.toLowerCase());
+
+                    return !segments.some(segment =>
+                        [
+                            "target",
+                            ".git",
+                            "node_modules"
+                        ].includes(segment)
+                    );
                 }
-
-                const firstFolder = relativePath.split(path.sep)[0];
-
-                return ![
-                    "target",
-                    ".git",
-                    "node_modules"
-                ].includes(firstFolder);
             }
-        });
+        );
 
-        // Resolve the generated test file inside the temporary copy.
-        const testFilePath = getSafeDestination(
-            validationDirectory,
+        const safeTestPath = getSafeDestination(
+            temporaryProjectRoot,
             testRelativePath
         );
 
-        await fs.mkdir(path.dirname(testFilePath), {
-            recursive: true
-        });
+        await fs.mkdir(
+            path.dirname(safeTestPath),
+            { recursive: true }
+        );
 
-        // Replace only the temporary copy's test file.
         await fs.writeFile(
-            testFilePath,
+            safeTestPath,
             generatedTestCode,
             "utf8"
         );
 
-        // Compile and execute the complete Maven test suite.
-
-        // Identify the generated test class.
-        const testClassName = path.posix.basename(
+        const testClassName = path.basename(
             testRelativePath,
             ".java"
         );
 
-        // Compile and execute only the generated test class.
         const result = await runMavenTests(
-            validationDirectory,
+            temporaryProjectRoot,
             testClassName
         );
 
+        const surefireDiagnostics = result.passed
+            ? ""
+            : await readSurefireFailureDiagnostics(
+                temporaryProjectRoot,
+                testClassName
+            );
 
         return {
-            passed: result.exitCode === 0,
+            passed: result.passed,
             exitCode: result.exitCode,
             output: result.stdout,
-            errorOutput: result.stderr
+            errorOutput: result.stderr,
+            surefireDiagnostics,
+            timedOut: result.timedOut,
+            outputExceeded: result.outputExceeded
         };
-
+    } catch (error) {
+        return {
+            passed: false,
+            exitCode: -1,
+            output: "",
+            errorOutput: error.message,
+            surefireDiagnostics: "",
+            timedOut: false,
+            outputExceeded: false
+        };
     } finally {
-        // Always remove the temporary project.
-        await fs.rm(validationDirectory, {
-            recursive: true,
-            force: true
-        });
+        await fs.rm(
+            temporaryDirectory,
+            {
+                recursive: true,
+                force: true
+            }
+        ).catch(() => { });
     }
 }
 
 
+// ==========================================
+// JACOCO XML HELPERS
+// ==========================================
 
-function parseXmlAttributes(attributeText) {
+function parseXmlAttributes(attributeString) {
     const attributes = {};
 
-    for (const match of attributeText.matchAll(
-        /([A-Za-z_:][\w:.-]*)="([^"]*)"/g
-    )) {
-        const value = match[2]
-            .replace(/&lt;/g, "<")
-            .replace(/&gt;/g, ">")
-            .replace(/&quot;/g, '"')
-            .replace(/&apos;/g, "'")
-            .replace(/&amp;/g, "&");
+    const pattern = /([\w:-]+)="([^"]*)"/g;
 
-        attributes[match[1]] = value;
+    let match;
+
+    while ((match = pattern.exec(attributeString)) !== null) {
+        attributes[match[1]] = match[2];
     }
 
     return attributes;
 }
 
 
-function createCoverageMetric(counter) {
-    if (!counter) {
+function createCoverageMetric(covered, missed) {
+    const coveredCount = Number(covered) || 0;
+    const missedCount = Number(missed) || 0;
+
+    const total = coveredCount + missedCount;
+
+    const percentage = total === 0
+        ? null
+        : Number(
+            ((coveredCount / total) * 100).toFixed(2)
+        );
+
+    return {
+        covered: coveredCount,
+        missed: missedCount,
+        total,
+        percentage
+    };
+}
+
+
+function extractJacocoCoverage(xml, sourcePath = null) {
+    if (typeof xml !== "string" || !xml.trim()) {
         return null;
     }
 
-    const missed = counter.missed;
-    const covered = counter.covered;
-    const total = missed + covered;
-
-    return {
-        missed,
-        covered,
-        total,
-        percentage: total === 0
-            ? null
-            : Number(((covered / total) * 100).toFixed(2))
+    const totals = {
+        instruction: null,
+        branch: null,
+        line: null,
+        method: null,
+        complexity: null
     };
-}
 
-// Extract project and selected-class coverage from JaCoCo XML.
-function extractJacocoCoverage(xml, sourcePath = null) {
-    const packageMatches = [
-        ...xml.matchAll(/<package\b([^>]*)>([\s\S]*?)<\/package>/g)
-    ];
+    const counterPattern =
+        /<counter\s+([^>]+?)\/>/g;
 
-    const classes = [];
-    const totalCounters = {};
+    let counterMatch;
 
-    let targetClassName = null;
-    let targetPackageName = null;
-    let targetSourceName = null;
-
-    if (sourcePath) {
-        const relativePath = sourcePath.slice(
-            "src/main/java/".length
+    while (
+        (counterMatch = counterPattern.exec(xml)) !== null
+    ) {
+        const attributes = parseXmlAttributes(
+            counterMatch[1]
         );
 
-        targetClassName = relativePath.replace(/\.java$/, "");
-        targetPackageName = path.posix.dirname(targetClassName);
+        const type = attributes.type;
 
-        if (targetPackageName === ".") {
-            targetPackageName = "";
+        if (!Object.prototype.hasOwnProperty.call(
+            totals,
+            type.toLowerCase()
+        )) {
+            continue;
         }
 
-        targetSourceName = path.posix.basename(relativePath);
+        totals[type.toLowerCase()] = createCoverageMetric(
+            attributes.covered,
+            attributes.missed
+        );
     }
 
-    let targetClass = null;
-    let targetSourceLines = [];
+    let selectedClass = null;
 
-    for (const packageMatch of packageMatches) {
-        const packageAttributes = parseXmlAttributes(
-            packageMatch[1]
-        );
+    if (sourcePath) {
+        const requestedClassName = path
+            .basename(sourcePath)
+            .replace(/\.java$/i, "");
 
-        const packageName = packageAttributes.name || "";
-        const packageBody = packageMatch[2];
+        const classPattern =
+            /<class\s+([^>]+)>([\s\S]*?)<\/class>/g;
 
-        // Read class-level counters, excluding method counters.
+        let classMatch;
 
-        // Read class-level and individual method coverage.
-        for (const classMatch of packageBody.matchAll(
-            /<class\b([^>]*)>([\s\S]*?)<\/class>/g
-        )) {
-            const classAttributes = parseXmlAttributes(
+        while (
+            (classMatch = classPattern.exec(xml)) !== null
+        ) {
+            const attributes = parseXmlAttributes(
                 classMatch[1]
             );
 
-            const className = classAttributes.name;
-            const classContent = classMatch[2];
+            const className = attributes.name || "";
 
-            // Extract individual method coverage.
-            const methodDetails = [];
-
-            for (const methodMatch of classContent.matchAll(
-                /<method\b([^>]*)>([\s\S]*?)<\/method>/g
-            )) {
-                const methodAttributes = parseXmlAttributes(
-                    methodMatch[1]
-                );
-
-                const methodCounters = {};
-
-                for (const counterMatch of methodMatch[2].matchAll(
-                    /<counter\b([^>]*)\/>/g
-                )) {
-                    const attributes = parseXmlAttributes(
-                        counterMatch[1]
-                    );
-
-                    if (!attributes.type) {
-                        continue;
-                    }
-
-                    methodCounters[attributes.type] = {
-                        missed: Number(attributes.missed || 0),
-                        covered: Number(attributes.covered || 0)
-                    };
-                }
-
-                const methodMetrics = {
-                    instructions: createCoverageMetric(
-                        methodCounters.INSTRUCTION
-                    ),
-                    branches: createCoverageMetric(
-                        methodCounters.BRANCH
-                    ),
-                    lines: createCoverageMetric(
-                        methodCounters.LINE
-                    ),
-                    complexity: createCoverageMetric(
-                        methodCounters.COMPLEXITY
-                    ),
-                    methods: createCoverageMetric(
-                        methodCounters.METHOD
-                    )
-                };
-
-                methodDetails.push({
-                    name: methodAttributes.name,
-                    descriptor: methodAttributes.desc,
-                    firstLine: Number(methodAttributes.line) || null,
-                    metrics: methodMetrics
-                });
+            if (
+                className.split("/").pop() !== requestedClassName
+            ) {
+                continue;
             }
 
-            // Remove method elements before extracting class-level counters.
-            const classBody = classContent.replace(
-                /<method\b[\s\S]*?<\/method>/g,
-                ""
-            );
+            const classXml = classMatch[2];
 
-            const counters = {};
-
-            for (const counterMatch of classBody.matchAll(
-                /<counter\b([^>]*)\/>/g
-            )) {
-                const attributes = parseXmlAttributes(
-                    counterMatch[1]
-                );
-
-                if (!attributes.type) {
-                    continue;
-                }
-
-                counters[attributes.type] = {
-                    missed: Number(attributes.missed || 0),
-                    covered: Number(attributes.covered || 0)
-                };
-            }
-
-            // Add class counters to project totals.
-            for (const [type, counter] of Object.entries(counters)) {
-                if (!totalCounters[type]) {
-                    totalCounters[type] = {
-                        missed: 0,
-                        covered: 0
-                    };
-                }
-
-                totalCounters[type].missed += counter.missed;
-                totalCounters[type].covered += counter.covered;
-            }
-
-            const metrics = {
-                instructions: createCoverageMetric(
-                    counters.INSTRUCTION
-                ),
-                branches: createCoverageMetric(
-                    counters.BRANCH
-                ),
-                lines: createCoverageMetric(
-                    counters.LINE
-                ),
-                methods: createCoverageMetric(
-                    counters.METHOD
-                ),
-                complexity: createCoverageMetric(
-                    counters.COMPLEXITY
-                )
+            const classCounters = {
+                instruction: null,
+                branch: null,
+                line: null,
+                method: null,
+                complexity: null
             };
 
-            const uncoveredMethods = methodDetails.filter(method =>
-                method.metrics.instructions?.missed > 0 ||
-                method.metrics.branches?.missed > 0 ||
-                method.metrics.lines?.missed > 0
-            );
+            const classCounterPattern =
+                /<counter\s+([^>]+?)\/>/g;
 
-            const classInfo = {
-                name: className,
-                metrics,
-                methods: methodDetails,
-                uncoveredMethods
-            };
+            let classCounterMatch;
 
-            classes.push(classInfo);
-
-            if (className === targetClassName) {
-                targetClass = classInfo;
-            }
-        }
-
-
-
-
-
-        // Read source-line information for the selected Java file.
-        if (sourcePath && packageName === targetPackageName) {
-            for (const sourceMatch of packageBody.matchAll(
-                /<sourcefile\b([^>]*)>([\s\S]*?)<\/sourcefile>/g
-            )) {
-                const sourceAttributes = parseXmlAttributes(
-                    sourceMatch[1]
+            while (
+                (classCounterMatch =
+                    classCounterPattern.exec(classXml)) !== null
+            ) {
+                const counterAttributes = parseXmlAttributes(
+                    classCounterMatch[1]
                 );
 
-                if (sourceAttributes.name !== targetSourceName) {
-                    continue;
-                }
+                const type = (
+                    counterAttributes.type || ""
+                ).toLowerCase();
 
-                targetSourceLines = [
-                    ...sourceMatch[2].matchAll(
-                        /<line\b([^>]*)\/>/g
+                if (
+                    Object.prototype.hasOwnProperty.call(
+                        classCounters,
+                        type
                     )
-                ].map(lineMatch => {
-                    const attributes = parseXmlAttributes(
-                        lineMatch[1]
+                ) {
+                    classCounters[type] = createCoverageMetric(
+                        counterAttributes.covered,
+                        counterAttributes.missed
                     );
-
-                    return {
-                        line: Number(attributes.nr),
-                        missedInstructions: Number(attributes.mi || 0),
-                        coveredInstructions: Number(attributes.ci || 0),
-                        missedBranches: Number(attributes.mb || 0),
-                        coveredBranches: Number(attributes.cb || 0)
-                    };
-                });
+                }
             }
-        }
-    }
 
-    const totals = {};
+            selectedClass = {
+                name: requestedClassName,
+                counters: classCounters
+            };
 
-    for (const [type, counter] of Object.entries(totalCounters)) {
-        const metricNames = {
-            INSTRUCTION: "instructions",
-            BRANCH: "branches",
-            LINE: "lines",
-            METHOD: "methods",
-            COMPLEXITY: "complexity",
-            CLASS: "classes"
-        };
-
-        const metricName = metricNames[type];
-
-        if (metricName) {
-            totals[metricName] = createCoverageMetric(counter);
+            break;
         }
     }
 
     return {
-        totals,
-        classCount: classes.length,
-        targetClass: targetClass
-            ? {
-                ...targetClass,
-                sourceLines: targetSourceLines,
-                uncoveredLines: targetSourceLines.filter(line =>
-                    line.missedInstructions > 0 ||
-                    line.missedBranches > 0
-                )
-            }
-            : null
+        total: totals,
+        selectedClass
     };
 }
 
 
+// ==========================================
+// END OF PART 1
+// ==========================================
 
 // ==========================================
-// 4. CREATE PROJECT MANUALLY
+// CREATE PROJECT
+// POST /api/projects
 // ==========================================
 
 router.post("/", async (req, res) => {
@@ -777,245 +843,454 @@ router.post("/", async (req, res) => {
             });
         }
 
-        if (
-            typeof description !== "undefined" &&
-            typeof description !== "string"
-        ) {
-            return res.status(400).json({
-                success: false,
-                message: "Invalid project description."
-            });
-        }
-
         const project = await Project.create({
             name: name.trim(),
-            description: description || ""
+            description:
+                typeof description === "string"
+                    ? description.trim()
+                    : "",
+            language: "Java",
+            status: "active",
+            sourceType: "manual"
         });
 
-        res.status(201).json({
+        return res.status(201).json({
             success: true,
-            message: "Project created successfully!",
+            message: "Project created successfully.",
             project
         });
 
     } catch (error) {
-        console.error("Create project error:", error.message);
+        console.error("[JavTes] Create project error:", error);
 
-        res.status(500).json({
+        return res.status(500).json({
             success: false,
-            message: error.message
+            message: "Failed to create project.",
+            error: error.message
         });
     }
 });
 
 
 // ==========================================
-// 5. IMPORT JAVA MAVEN PROJECT FROM ZIP
+// IMPORT JAVA MAVEN PROJECT
+// POST /api/projects/import
 // ==========================================
 
-router.post("/import", uploadProjectZip, async (req, res) => {
-    let destination = null;
-
-    try {
-        if (!req.file) {
-            return res.status(400).json({
-                success: false,
-                message: "Please upload a ZIP file."
-            });
-        }
-
-        // Validate basic ZIP signature
-        const signature = req.file.buffer
-            .subarray(0, 2)
-            .toString();
-
-        if (signature !== "PK") {
-            return res.status(400).json({
-                success: false,
-                message: "The uploaded file is not a valid ZIP archive."
-            });
-        }
-
-        const zip = new AdmZip(req.file.buffer);
-        const entries = zip.getEntries();
-
-        // Limit the number of entries
-        if (entries.length > 1000) {
-            throw new Error(
-                "The ZIP contains too many files."
-            );
-        }
-
-        const files = [];
-        const seenPaths = new Set();
-
-        let totalSize = 0;
-
-        // Validate all archive entries
-        for (const entry of entries) {
-            const relativePath = normalizeEntryName(
-                entry.entryName
-            );
-
-            if (entry.isDirectory) {
-                continue;
+router.post(
+    "/import",
+    (req, res, next) => {
+        uploadProjectZip(req, res, error => {
+            if (error) {
+                return res.status(400).json({
+                    success: false,
+                    message: error.message || "ZIP upload failed."
+                });
             }
 
-            if (seenPaths.has(relativePath)) {
-                throw new Error(
-                    "The ZIP contains duplicate file paths."
-                );
-            }
-
-            seenPaths.add(relativePath);
-
-            totalSize += Number(entry.header.size || 0);
-
-            if (totalSize > 50 * 1024 * 1024) {
-                throw new Error(
-                    "Extracted project exceeds the 50 MB limit."
-                );
-            }
-
-            files.push({
-                entry,
-                relativePath
-            });
-        }
-
-        // Locate pom.xml
-        const pomFiles = files.filter(file =>
-            path.posix.basename(file.relativePath) === "pom.xml"
-        );
-
-        if (pomFiles.length !== 1) {
-            throw new Error(
-                "Please upload a single-module Maven project containing exactly one pom.xml."
-            );
-        }
-
-        // Determine Maven project root
-        const projectRoot = path.posix.dirname(
-            pomFiles[0].relativePath
-        );
-
-        const normalizedRoot =
-            projectRoot === "." ? "" : projectRoot;
-
-        // Identify Java source files
-        const javaFiles = files.filter(file => {
-            const relative = normalizedRoot
-                ? file.relativePath.slice(
-                    normalizedRoot.length + 1
-                )
-                : file.relativePath;
-
-            return (
-                relative.endsWith(".java") &&
-                !relative.startsWith("../")
-            );
+            next();
         });
+    },
+    async (req, res) => {
+        let projectDirectory = null;
+        let projectSaved = false;
 
-        if (javaFiles.length === 0) {
-            throw new Error(
-                "No Java source files were found in the Maven project."
+        try {
+            const { name, description } = req.body;
+
+            if (!req.file) {
+                return res.status(400).json({
+                    success: false,
+                    message: "Please upload a ZIP file."
+                });
+            }
+
+            if (
+                typeof name !== "string" ||
+                !name.trim()
+            ) {
+                return res.status(400).json({
+                    success: false,
+                    message: "Project name is required."
+                });
+            }
+
+            // ----------------------------------
+            // Verify ZIP file signature
+            // ----------------------------------
+
+            const buffer = req.file.buffer;
+
+            if (
+                !buffer ||
+                buffer.length < 4 ||
+                buffer[0] !== 0x50 ||
+                buffer[1] !== 0x4B
+            ) {
+                return res.status(400).json({
+                    success: false,
+                    message: "The uploaded file is not a valid ZIP archive."
+                });
+            }
+
+            // ----------------------------------
+            // Read ZIP archive
+            // ----------------------------------
+
+            let zip;
+
+            try {
+                zip = new AdmZip(buffer);
+            } catch (error) {
+                return res.status(400).json({
+                    success: false,
+                    message: "Unable to read the ZIP archive."
+                });
+            }
+
+            const entries = zip.getEntries();
+
+            if (
+                !entries.length ||
+                entries.length > MAX_ZIP_ENTRIES
+            ) {
+                return res.status(400).json({
+                    success: false,
+                    message: `ZIP archive must contain between 1 and ${MAX_ZIP_ENTRIES} entries.`
+                });
+            }
+
+            // ----------------------------------
+            // Validate archive entries
+            // ----------------------------------
+
+            const normalizedEntries = [];
+            const seenPaths = new Set();
+
+            let totalExtractedSize = 0;
+
+            for (const entry of entries) {
+                const originalEntryName = entry.entryName;
+
+                let normalizedName;
+
+                try {
+                    normalizedName = normalizeEntryName(
+                        originalEntryName
+                    );
+                } catch (error) {
+                    return res.status(400).json({
+                        success: false,
+                        message: error.message
+                    });
+                }
+
+                if (!normalizedName) {
+                    continue;
+                }
+
+                const isDirectory = entry.isDirectory;
+
+                const normalizedKey = normalizedName.toLowerCase();
+
+                if (seenPaths.has(normalizedKey)) {
+                    return res.status(400).json({
+                        success: false,
+                        message: `Duplicate ZIP entry detected: ${normalizedName}`
+                    });
+                }
+
+                seenPaths.add(normalizedKey);
+
+                // ----------------------------------
+                // Reject symbolic links
+                // ----------------------------------
+
+                const unixMode = (
+                    entry.header?.attr >>> 16
+                ) & 0xFFFF;
+
+                const fileType = unixMode & 0xF000;
+
+                if (fileType === 0xA000) {
+                    return res.status(400).json({
+                        success: false,
+                        message: "Symbolic links are not allowed in uploaded projects."
+                    });
+                }
+
+                // ----------------------------------
+                // Check extracted size
+                // ----------------------------------
+
+                if (!isDirectory) {
+                    const entrySize = Number(
+                        entry.header?.size || 0
+                    );
+
+                    if (
+                        !Number.isFinite(entrySize) ||
+                        entrySize < 0
+                    ) {
+                        return res.status(400).json({
+                            success: false,
+                            message: "Invalid ZIP entry size."
+                        });
+                    }
+
+                    totalExtractedSize += entrySize;
+
+                    if (
+                        totalExtractedSize > MAX_EXTRACTED_SIZE
+                    ) {
+                        return res.status(400).json({
+                            success: false,
+                            message: "Extracted project exceeds the 50 MB limit."
+                        });
+                    }
+                }
+
+                normalizedEntries.push({
+                    entry,
+                    normalizedName,
+                    isDirectory
+                });
+            }
+
+            // ----------------------------------
+            // Locate pom.xml files
+            // ----------------------------------
+
+            const pomEntries = normalizedEntries.filter(
+                item =>
+                    !item.isDirectory &&
+                    path.posix.basename(item.normalizedName) === "pom.xml"
             );
-        }
 
-        // Project metadata
-        const projectId = new mongoose.Types.ObjectId();
+            if (pomEntries.length !== 1) {
+                return res.status(400).json({
+                    success: false,
+                    message: "The ZIP archive must contain exactly one pom.xml file."
+                });
+            }
 
-        const defaultName = normalizedRoot
-            ? path.posix.basename(normalizedRoot)
-            : path.parse(req.file.originalname).name;
+            const pomRelativePath = pomEntries[0].normalizedName;
 
-        const name =
-            typeof req.body.name === "string" &&
-                req.body.name.trim()
-                ? req.body.name.trim()
-                : defaultName;
-
-        const description =
-            typeof req.body.description === "string"
-                ? req.body.description
-                : "Imported Java Maven project.";
-
-        // Create workspace directory
-        destination = path.resolve(
-            WORKSPACE_DIR,
-            projectId.toString()
-        );
-
-        await fs.mkdir(destination, {
-            recursive: true
-        });
-
-        // Extract ZIP files safely
-        for (const file of files) {
-            const outputPath = getSafeDestination(
-                destination,
-                file.relativePath
+            const projectRootRelative = path.posix.dirname(
+                pomRelativePath
             );
 
-            await fs.mkdir(
-                path.dirname(outputPath),
-                {
-                    recursive: true
+            const normalizedProjectRoot =
+                projectRootRelative === "."
+                    ? "."
+                    : projectRootRelative;
+
+            // ----------------------------------
+            // Require Java source files
+            // ----------------------------------
+
+            const javaEntries = normalizedEntries.filter(
+                item =>
+                    !item.isDirectory &&
+                    item.normalizedName.toLowerCase().endsWith(".java") &&
+                    (
+                        item.normalizedName.startsWith(
+                            normalizedProjectRoot === "."
+                                ? "src/main/java/"
+                                : `${normalizedProjectRoot}/src/main/java/`
+                        ) ||
+                        item.normalizedName.startsWith(
+                            normalizedProjectRoot === "."
+                                ? "src/test/java/"
+                                : `${normalizedProjectRoot}/src/test/java/`
+                        )
+                    )
+            );
+
+            const mainJavaEntries = javaEntries.filter(
+                item => {
+                    const relativePath =
+                        normalizedProjectRoot === "."
+                            ? item.normalizedName
+                            : item.normalizedName.slice(
+                                normalizedProjectRoot.length + 1
+                            );
+
+                    return relativePath.startsWith(
+                        "src/main/java/"
+                    );
                 }
             );
 
-            await fs.writeFile(
-                outputPath,
-                file.entry.getData()
+            if (!mainJavaEntries.length) {
+                return res.status(400).json({
+                    success: false,
+                    message: "The uploaded Maven project must contain Java source files inside src/main/java."
+                });
+            }
+
+            // ----------------------------------
+            // Create workspace directory
+            // ----------------------------------
+
+            const projectId = new mongoose.Types.ObjectId();
+
+            projectDirectory = path.resolve(
+                WORKSPACE_DIR,
+                projectId.toString()
             );
+
+            if (!isPathInsideDirectory(
+                WORKSPACE_DIR,
+                projectDirectory
+            )) {
+                throw new Error("Invalid project workspace path.");
+            }
+
+            await fs.mkdir(
+                projectDirectory,
+                { recursive: true }
+            );
+
+            // ----------------------------------
+            // Extract validated ZIP entries
+            // ----------------------------------
+
+            for (const item of normalizedEntries) {
+                const destinationPath = getSafeDestination(
+                    projectDirectory,
+                    item.normalizedName
+                );
+
+                if (item.isDirectory) {
+                    await fs.mkdir(
+                        destinationPath,
+                        { recursive: true }
+                    );
+
+                    continue;
+                }
+
+                await fs.mkdir(
+                    path.dirname(destinationPath),
+                    { recursive: true }
+                );
+
+                const content = item.entry.getData();
+
+                if (
+                    content.length > MAX_EXTRACTED_SIZE
+                ) {
+                    throw new Error(
+                        "ZIP entry exceeds the allowed extracted size."
+                    );
+                }
+
+                await fs.writeFile(
+                    destinationPath,
+                    content,
+                    {
+                        flag: "wx"
+                    }
+                );
+            }
+
+            // ----------------------------------
+            // Verify extracted Maven project
+            // ----------------------------------
+
+            const extractedProjectRoot = path.resolve(
+                projectDirectory,
+                normalizedProjectRoot
+            );
+
+            if (!isPathInsideDirectory(
+                projectDirectory,
+                extractedProjectRoot
+            )) {
+                throw new Error("Invalid extracted project root.");
+            }
+
+            const extractedPomPath = path.join(
+                extractedProjectRoot,
+                "pom.xml"
+            );
+
+            const extractedPomStats = await fs.stat(
+                extractedPomPath
+            ).catch(() => null);
+
+            if (
+                !extractedPomStats ||
+                !extractedPomStats.isFile()
+            ) {
+                throw new Error(
+                    "The extracted Maven pom.xml file could not be verified."
+                );
+            }
+
+            // ----------------------------------
+            // Save project information
+            // ----------------------------------
+
+            const project = await Project.create({
+                _id: projectId,
+                name: name.trim(),
+                description:
+                    typeof description === "string"
+                        ? description.trim()
+                        : "",
+                language: "Java",
+                projectType: "Maven",
+                status: "active",
+                sourceType: "uploaded",
+                originalFilename: req.file.originalname,
+                workspacePath: projectId.toString(),
+                projectRoot: normalizedProjectRoot,
+                sourceFileCount: mainJavaEntries.length
+            });
+
+            projectSaved = true;
+
+            return res.status(201).json({
+                success: true,
+                message: "Java Maven project imported successfully.",
+                project,
+                sourceFileCount: mainJavaEntries.length
+            });
+
+        } catch (error) {
+            console.error("[JavTes] Project import error:", error);
+
+            // Remove incomplete workspace when import fails.
+            if (projectDirectory && !projectSaved) {
+                await fs.rm(
+                    projectDirectory,
+                    {
+                        recursive: true,
+                        force: true
+                    }
+                ).catch(cleanupError => {
+                    console.error(
+                        "[JavTes] Workspace cleanup error:",
+                        cleanupError
+                    );
+                });
+            }
+
+            return res.status(500).json({
+                success: false,
+                message: "Failed to import Java Maven project.",
+                error: error.message
+            });
         }
-
-        // Save project in MongoDB
-        const project = await Project.create({
-            _id: projectId,
-            name,
-            description,
-            language: "Java",
-            projectType: "Maven",
-            status: "active",
-            sourceType: "uploaded",
-            originalFilename: req.file.originalname,
-            workspacePath: projectId.toString(),
-            projectRoot: normalizedRoot || ".",
-            sourceFileCount: javaFiles.length
-        });
-
-        res.status(201).json({
-            success: true,
-            message: "Java Maven project imported successfully!",
-            project,
-            sourceFileCount: javaFiles.length
-        });
-
-    } catch (error) {
-        // Remove extracted files if the import fails
-        if (destination) {
-            await fs.rm(destination, {
-                recursive: true,
-                force: true
-            }).catch(() => { });
-        }
-
-        console.error(
-            "Project import error:",
-            error.message
-        );
-
-        res.status(400).json({
-            success: false,
-            message: error.message
-        });
     }
-});
+);
 
 
 // ==========================================
-// 6. GET ALL PROJECTS
+// GET ALL PROJECTS
+// GET /api/projects
 // ==========================================
 
 router.get("/", async (req, res) => {
@@ -1023,39 +1298,46 @@ router.get("/", async (req, res) => {
         const projects = await Project.find()
             .sort({ createdAt: -1 });
 
-        res.json({
+        return res.status(200).json({
             success: true,
             count: projects.length,
             projects
         });
 
     } catch (error) {
-        console.error("Get projects error:", error.message);
+        console.error("[JavTes] Get projects error:", error);
 
-        res.status(500).json({
+        return res.status(500).json({
             success: false,
-            message: error.message
+            message: "Failed to retrieve projects.",
+            error: error.message
         });
     }
 });
 
 
 // ==========================================
-// 7. GET JAVA SOURCE FILES
+// END OF PART 2
+// ==========================================
+
+
+// ==========================================
+// GET PROJECT FILES
+// GET /api/projects/:id/files
 // ==========================================
 
 router.get("/:id/files", async (req, res) => {
     try {
-        if (!mongoose.isValidObjectId(req.params.id)) {
+        const { id } = req.params;
+
+        if (!isValidObjectId(id)) {
             return res.status(400).json({
                 success: false,
                 message: "Invalid project ID."
             });
         }
 
-        const project = await Project.findById(
-            req.params.id
-        );
+        const project = await Project.findById(id);
 
         if (!project) {
             return res.status(404).json({
@@ -1064,1210 +1346,558 @@ router.get("/:id/files", async (req, res) => {
             });
         }
 
-        const projectRoot = resolveImportedProject(project);
+        if (project.sourceType !== "uploaded") {
+            return res.status(400).json({
+                success: false,
+                message: "This project does not contain uploaded source files."
+            });
+        }
 
-        // Locate main Java source files
-        const mainFiles = await collectJavaFiles(
-            path.join(
-                projectRoot,
-                "src",
-                "main",
-                "java"
-            ),
-            projectRoot
+        const { projectRoot } = await resolveImportedProject(
+            project
         );
 
-        // Locate Java test source files
-        const testFiles = await collectJavaFiles(
-            path.join(
-                projectRoot,
-                "src",
-                "test",
-                "java"
-            ),
-            projectRoot
+        const mainSourceDirectory = path.join(
+            projectRoot,
+            "src",
+            "main",
+            "java"
         );
 
-        // Check Maven configuration
+        const testSourceDirectory = path.join(
+            projectRoot,
+            "src",
+            "test",
+            "java"
+        );
+
+        // ----------------------------------
+        // Collect source files
+        // ----------------------------------
+
+        const mainFiles = await fs.access(
+            mainSourceDirectory
+        ).then(
+            () => collectJavaFiles(
+                mainSourceDirectory,
+                projectRoot
+            )
+        ).catch(() => []);
+
+        const testFiles = await fs.access(
+            testSourceDirectory
+        ).then(
+            () => collectJavaFiles(
+                testSourceDirectory,
+                projectRoot
+            )
+        ).catch(() => []);
+
+        // ----------------------------------
+        // Check pom.xml
+        // ----------------------------------
+
         const pomPath = path.join(
             projectRoot,
             "pom.xml"
         );
 
-        const pomInfo = await fs.stat(pomPath)
-            .catch(() => null);
+        const pomStats = await fs.lstat(
+            pomPath
+        ).catch(() => null);
 
-        const pomExists = pomInfo?.isFile() || false;
-
-        const files = [];
-
-        if (pomExists) {
-            files.push({
-                name: "pom.xml",
-                path: "pom.xml",
-                type: "config"
-            });
-        }
-
-        files.push(
-            ...mainFiles.map(file => ({
-                ...file,
-                sourceSet: "main"
-            })),
-            ...testFiles.map(file => ({
-                ...file,
-                sourceSet: "test"
-            }))
+        const pomExists = Boolean(
+            pomStats &&
+            pomStats.isFile() &&
+            !pomStats.isSymbolicLink()
         );
 
-        res.json({
+        return res.status(200).json({
             success: true,
-            project: project.name,
-            count: files.length,
-            files
-        });
-
-    } catch (error) {
-        console.error(
-            "File listing error:",
-            error.message
-        );
-
-        res.status(400).json({
-            success: false,
-            message: error.message
-        });
-    }
-});
-
-
-// ==========================================
-// 8. READ JAVA SOURCE CODE
-// ==========================================
-
-router.get("/:id/files/content", async (req, res) => {
-    try {
-        if (!mongoose.isValidObjectId(req.params.id)) {
-            return res.status(400).json({
-                success: false,
-                message: "Invalid project ID."
-            });
-        }
-
-        const project = await Project.findById(
-            req.params.id
-        );
-
-        if (!project) {
-            return res.status(404).json({
-                success: false,
-                message: "Project not found."
-            });
-        }
-
-        if (typeof req.query.path !== "string") {
-            return res.status(400).json({
-                success: false,
-                message: "File path is required."
-            });
-        }
-
-        const relativePath = normalizeEntryName(
-            req.query.path
-        );
-
-        const isPom = relativePath === "pom.xml";
-
-        const isJavaFile =
-            /^(src\/main\/java|src\/test\/java)\/.+\.java$/.test(
-                relativePath
-            );
-
-        if (!isPom && !isJavaFile) {
-            return res.status(403).json({
-                success: false,
-                message: "This file type or location is not permitted."
-            });
-        }
-
-        const projectRoot = resolveImportedProject(project);
-
-        const filePath = getSafeDestination(
-            projectRoot,
-            relativePath
-        );
-
-        const fileInfo = await fs.lstat(filePath);
-
-        if (
-            !fileInfo.isFile() ||
-            fileInfo.isSymbolicLink() ||
-            fileInfo.size > 200 * 1024
-        ) {
-            return res.status(400).json({
-                success: false,
-                message: "File is invalid or exceeds the 200 KB limit."
-            });
-        }
-
-        const content = await fs.readFile(
-            filePath,
-            "utf8"
-        );
-
-        res.json({
-            success: true,
-            file: {
-                name: path.basename(relativePath),
-                path: relativePath,
-                content
-            }
-        });
-
-    } catch (error) {
-        console.error(
-            "File reading error:",
-            error.message
-        );
-
-        res.status(400).json({
-            success: false,
-            message: error.message
-        });
-    }
-});
-
-
-
-// ==========================================
-// 9. GENERATE JUNIT TESTS USING OLLAMA
-// ==========================================
-
-router.post("/:id/generate-tests", async (req, res) => {
-    try {
-        const { filePath } = req.body;
-
-        // Validate project ID
-        if (!mongoose.isValidObjectId(req.params.id)) {
-            return res.status(400).json({
-                success: false,
-                message: "Invalid project ID."
-            });
-        }
-
-        // Validate requested file path
-        if (typeof filePath !== "string") {
-            return res.status(400).json({
-                success: false,
-                message: "Java file path is required."
-            });
-        }
-
-        const relativePath = normalizeEntryName(filePath);
-
-        // Only allow main Java source files
-        if (
-            !/^src\/main\/java\/.+\.java$/.test(relativePath)
-        ) {
-            return res.status(403).json({
-                success: false,
-                message: "Please select a Java source file from src/main/java."
-            });
-        }
-
-        // Find project
-        const project = await Project.findById(req.params.id);
-
-        if (!project) {
-            return res.status(404).json({
-                success: false,
-                message: "Project not found."
-            });
-        }
-
-        // Resolve project directory safely
-        const projectRoot = resolveImportedProject(project);
-
-        const sourcePath = getSafeDestination(
-            projectRoot,
-            relativePath
-        );
-
-        // Validate source file
-        const fileInfo = await fs.lstat(sourcePath);
-
-        if (
-            !fileInfo.isFile() ||
-            fileInfo.isSymbolicLink() ||
-            fileInfo.size > 200 * 1024
-        ) {
-            return res.status(400).json({
-                success: false,
-                message: "Java source file is invalid or too large."
-            });
-        }
-
-        const sourceCode = await fs.readFile(
-            sourcePath,
-            "utf8"
-        );
-
-        const className = path.basename(
-            relativePath,
-            ".java"
-        );
-
-
-
-
-        const packageMatch = sourceCode.match(
-            /^\s*package\s+([\w.]+)\s*;/m
-        );
-
-        const expectedPackage = packageMatch
-            ? packageMatch[1]
-            : null;
-
-
-        const prompt = [
-            "You are an expert Java JUnit 5 unit testing engineer.",
-            "Generate one small, complete, compilable JUnit 5 test class.",
-            "",
-            "STRICT RULES:",
-            "1. The test class must be named " + className + "Test.",
-            "2. Preserve the source package declaration exactly.",
-            "3. Include the explicit import org.junit.jupiter.api.Test; whenever using @Test.",
-            "4. Use JUnit Jupiter 5 annotations and imports only.",
-            "5. Test only methods and constructors that actually exist in the source code.",
-            "6. Always call static methods using their declaring class name. Example: ClassName.method().",
-            "6a. Inspect every method declaration before generating a method call.",
-            "6b. Call static methods using their declaring class name.",
-            "6c. Call non-static methods using an instance of the declaring class.",
-            "6d. NEVER call a non-static method using the class name.",
-            "6e. Inspect the constructor before creating an object.",
-            "6f. If the class has an accessible no-argument constructor, you may instantiate it using new ClassName().",
-            "6g. If the constructor requires parameters, use an actually declared accessible constructor and its real parameters.",
-            "6h. NEVER invent a constructor or assume a no-argument constructor exists.",
-            "6i. Never call an instance method without an object reference.",
-            "6j. Before returning the test class, verify that every instance method call uses a valid object instance.",
-            "7. Read and trace the actual source implementation before deciding expected results.",
-            "8. Calculate every expected result by following the source code step by step.",
-            "9. Never guess, assume, or invent expected values.",
-            "10. For loops, calculate the exact iterations and relevant variable changes for every test input.",
-            "11. For conditional statements, test important branches and boundary conditions.",
-            "12. Verify every assertion against the actual source implementation before returning the test class.",
-            "13. Use JUnit 5 assertion methods such as assertEquals, assertTrue, assertFalse, assertNull, assertNotNull, and assertThrows when appropriate.",
-            "14. Always include the required static imports for every JUnit assertion method used.",
-
-            "14a. For every test method with an assertEquals assertion, declare the expected result in a correctly typed local variable named expected.",
-            "14b. Use the form assertEquals(expected, actual, delta) for floating-point comparisons, or assertEquals(expected, actual) for other types.",
-            "14c. Do not put a hardcoded expected literal directly into assertEquals.",
-            "14d. Each test method must contain exactly one expected variable and one assertEquals assertion when using assertEquals.",
-
-            "15. NEVER use Java's built-in assert keyword.",
-            "16. NEVER use System.out.println or manual result comparisons instead of JUnit assertions.",
-            "17. Never assume that a number is prime or non-prime without checking the implementation.",
-            "18. Never invent exceptions, methods, fields, parameters, or validation rules.",
-            "19. Include normal cases and important boundary cases.",
-            "",
-            "20. MANDATORY TEST COVERAGE REQUIREMENTS:",
-            "20a. Before generating tests, inspect every return statement in the source method.",
-            "20b. Include at least one test case that reaches every distinct return statement.",
-            "20c. Test both true and false outcomes of conditional branches whenever they lead to different execution paths.",
-            "21a. For numeric conditions, test boundary values, including the exact threshold and values immediately below or above it.",
-            "21b. Never omit a final fallback return statement.",
-            "21c. Do not consider test generation complete if any reachable return value has not been tested.",
-            "21d. Generate between 5 and 8 meaningful test methods.",
-            "21e. Do not generate duplicate or equivalent test cases.",
-            "21f. Each test method must test a distinct scenario.",
-            "21g. Prioritize branch coverage and boundary conditions.",
-            "21h. Return the complete test class within the output limit.",
-            "22. Include enough test inputs to exercise every reachable conditional branch and return path.",
-            "23. Do not add redundant test cases while required branches or return paths remain untested.",
-            "24. Do not generate a main method.",
-            "25. Do not use methods or variables that are not present or accessible.",
-            "26. Ensure all method calls, class names, imports, and assertions are syntactically valid.",
-            "27. Ensure the test class can compile with JUnit Jupiter 5.",
-            "28. Do not include unused imports.",
-            "29. Do not return partial code.",
-            "30. Return the complete Java source code only.",
-            "31. Do not use Markdown code fences.",
-            "32. Do not include explanations before or after the Java source code.",
-            "33. Do not stop before the final closing brace.",
-            "",
-            "EXPECTED PACKAGE:",
-            expectedPackage || "default package",
-            "",
-            "SOURCE CLASS NAME:",
-            className,
-            "",
-            "SOURCE CODE:",
-            sourceCode
-        ].join("\n");
-
-
-
-
-
-        // Connect to local Ollama
-        const ollamaUrl =
-            process.env.OLLAMA_BASE_URL ||
-            "http://127.0.0.1:11434";
-
-        const model =
-            process.env.OLLAMA_MODEL ||
-            "qwen2.5-coder:1.5b";
-
-        const aiResponse = await axios.post(
-            `${ollamaUrl}/api/generate`,
-            {
-                model,
-                prompt,
-                stream: false,
-                options: {
-                    temperature: 0.1,
-                    num_predict: 2000,
-                    repeat_penalty: 1.15,
-                    top_k: 30,
-                    top_p: 0.8
-                }
-            },
-            {
-                timeout: 180000
-            }
-        );
-
-        let generatedTestCode =
-            aiResponse.data.response?.trim() || "";
-
-        // Remove accidental Markdown code fences
-        generatedTestCode = generatedTestCode
-            .replace(/^```(?:java)?\s*/i, "")
-            .replace(/\s*```$/, "")
-            .trim();
-
-
-
-        // Ensure the explicit JUnit 5 @Test import exists.
-        const usesShortTestAnnotation =
-            /(^|\n)\s*@Test\b/m.test(generatedTestCode);
-
-        const hasExplicitTestImport =
-            /^\s*import\s+org\.junit\.jupiter\.api\.Test\s*;/m.test(
-                generatedTestCode
-            );
-
-        if (usesShortTestAnnotation && !hasExplicitTestImport) {
-            const packageDeclarationPattern =
-                /^(\s*package\s+[\w.]+\s*;)/m;
-
-            if (packageDeclarationPattern.test(generatedTestCode)) {
-                generatedTestCode = generatedTestCode.replace(
-                    packageDeclarationPattern,
-                    "$1\n\nimport org.junit.jupiter.api.Test;"
-                );
-            } else {
-                generatedTestCode =
-                    "import org.junit.jupiter.api.Test;\n\n" +
-                    generatedTestCode;
-            }
-
-            console.log(
-                "[JavTes] Automatically added missing JUnit @Test import."
-            );
-        }
-
-
-
-
-        // Automatically qualify unqualified calls to static methods
-        // declared in the selected source class.
-        function qualifyUnqualifiedStaticCalls(
-            testCode,
-            sourceCode,
-            sourceClassName
-        ) {
-            const staticMethodPattern =
-                /\bstatic\s+(?:(?:public|protected|private|final|synchronized|native|strictfp)\s+)*[\w$<>\[\].?]+\s+([A-Za-z_$][\w$]*)\s*\(/g;
-
-            const staticMethodNames = [
-                ...new Set(
-                    [...sourceCode.matchAll(staticMethodPattern)]
-                        .map(match => match[1])
-                )
-            ];
-
-            let correctedCode = testCode;
-
-            for (const methodName of staticMethodNames) {
-                const escapedName = methodName.replace(
-                    /[.*+?^${}()|[\]\\]/g,
-                    "\\$&"
-                );
-
-                // Do not modify calls that are already class-qualified
-                // or object-qualified.
-                const callPattern = new RegExp(
-                    `(?<![\\w$.])${escapedName}\\s*\\(`,
-                    "g"
-                );
-
-                correctedCode = correctedCode.replace(
-                    callPattern,
-                    `${sourceClassName}.${methodName}(`
-                );
-            }
-
-            return correctedCode;
-        }
-
-
-
-
-        // Correct class-qualified calls to non-static methods.
-        // Only use automatic object creation when an accessible
-        // no-argument constructor is confirmed.
-        function correctClassQualifiedInstanceCalls(
-            testCode,
-            sourceCode,
-            sourceClassName
-        ) {
-            const escapedClassName = sourceClassName.replace(
-                /[.*+?^${}()|[\]\\]/g,
-                "\\$&"
-            );
-
-            const classDeclarationPattern = new RegExp(
-                "\\bclass\\s+" + escapedClassName + "\\b"
-            );
-
-            if (!classDeclarationPattern.test(sourceCode)) {
-                return testCode;
-            }
-
-            // Find explicitly declared constructors.
-            const constructorPattern = new RegExp(
-                "^\\s*(public|protected|private)?\\s*" +
-                escapedClassName +
-                "\\s*\\(([^)]*)\\)\\s*\\{",
-                "gm"
-            );
-
-            const constructors = [
-                ...sourceCode.matchAll(constructorPattern)
-            ];
-
-            const hasAccessibleNoArgConstructor =
-                constructors.length === 0 ||
-                constructors.some(match =>
-                    match[2].trim() === "" &&
-                    match[1] !== "private"
-                );
-
-            if (!hasAccessibleNoArgConstructor) {
-                return testCode;
-            }
-
-            // Find method declarations.
-            const methodDeclarationPattern =
-                /^\s*(?:(?:public|protected|private|abstract|final|synchronized|native|strictfp)\s+)*(?:<[^>\n]+>\s*)?[\w$.[\]<>?,]+\s+([A-Za-z_$][\w$]*)\s*\([^;{}]*\)\s*(?:throws\s+[\w$.,\s]+)?\{/gm;
-
-            const declaredMethodNames = [
-                ...new Set(
-                    [...sourceCode.matchAll(methodDeclarationPattern)]
-                        .map(match => match[1])
-                )
-            ];
-
-            // Identify static methods.
-            const staticMethodPattern =
-                /\bstatic\s+(?:(?:public|protected|private|final|synchronized|native|strictfp)\s+)*[\w$<>\[\].?]+\s+([A-Za-z_$][\w$]*)\s*\(/g;
-
-            const staticMethodNames = new Set(
-                [...sourceCode.matchAll(staticMethodPattern)]
-                    .map(match => match[1])
-            );
-
-            const instanceMethodNames = declaredMethodNames.filter(
-                methodName => !staticMethodNames.has(methodName)
-            );
-
-            let correctedCode = testCode;
-
-            for (const methodName of instanceMethodNames) {
-                const escapedMethodName = methodName.replace(
-                    /[.*+?^${}()|[\]\\]/g,
-                    "\\$&"
-                );
-
-                const callPattern = new RegExp(
-                    `(?<![\\w$.])${escapedClassName}\\s*\\.\\s*${escapedMethodName}\\s*\\(`,
-                    "g"
-                );
-
-                correctedCode = correctedCode.replace(
-                    callPattern,
-                    `new ${sourceClassName}().${methodName}(`
-                );
-            }
-
-            return correctedCode;
-        }
-
-
-
-
-        // Correct unqualified calls to non-static methods.
-        // Only instantiate the source class if an accessible
-        // no-argument constructor is confirmed.
-        function qualifyUnqualifiedInstanceCalls(
-            testCode,
-            sourceCode,
-            sourceClassName
-        ) {
-            const escapedClassName = sourceClassName.replace(
-                /[.*+?^${}()|[\]\\]/g,
-                "\\$&"
-            );
-
-            // Confirm the source class exists.
-            const classPattern = new RegExp(
-                "\\bclass\\s+" + escapedClassName + "\\b"
-            );
-
-            if (!classPattern.test(sourceCode)) {
-                return testCode;
-            }
-
-            // Do not instantiate abstract classes automatically.
-            const abstractClassPattern = new RegExp(
-                "\\babstract\\s+class\\s+" + escapedClassName + "\\b"
-            );
-
-            if (abstractClassPattern.test(sourceCode)) {
-                return testCode;
-            }
-
-            // Detect explicitly declared constructors.
-            const constructorPattern = new RegExp(
-                "^\\s*(public|protected|private)?\\s*" +
-                escapedClassName +
-                "\\s*\\(([^)]*)\\)\\s*\\{",
-                "gm"
-            );
-
-            const constructors = [
-                ...sourceCode.matchAll(constructorPattern)
-            ];
-
-            const hasAccessibleNoArgConstructor =
-                constructors.length === 0 ||
-                constructors.some(match =>
-                    match[2].trim() === "" &&
-                    match[1] !== "private"
-                );
-
-            if (!hasAccessibleNoArgConstructor) {
-                console.log(
-                    "[JavTes] Cannot automatically instantiate " +
-                    sourceClassName +
-                    ": no accessible no-argument constructor."
-                );
-
-                return testCode;
-            }
-
-            // Find methods declared in the source class.
-            const methodDeclarationPattern =
-                /^\s*(?:(?:public|protected|private|abstract|final|synchronized|native|strictfp)\s+)*(?:<[^>\n]+>\s*)?[\w$.[\]<>?,]+\s+([A-Za-z_$][\w$]*)\s*\([^;{}]*\)\s*(?:throws\s+[\w$.,\s]+)?\{/gm;
-
-            const declaredMethodNames = [
-                ...new Set(
-                    [...sourceCode.matchAll(methodDeclarationPattern)]
-                        .map(match => match[1])
-                )
-            ];
-
-            // Identify static methods.
-            const staticMethodPattern =
-                /\bstatic\s+(?:(?:public|protected|private|final|synchronized|native|strictfp)\s+)*[\w$<>\[\].?]+\s+([A-Za-z_$][\w$]*)\s*\(/g;
-
-            const staticMethodNames = new Set(
-                [...sourceCode.matchAll(staticMethodPattern)]
-                    .map(match => match[1])
-            );
-
-            // Only instance methods should be corrected.
-            const instanceMethodNames = declaredMethodNames.filter(
-                methodName => !staticMethodNames.has(methodName)
-            );
-
-            let correctedCode = testCode;
-
-            for (const methodName of instanceMethodNames) {
-                const escapedMethodName = methodName.replace(
-                    /[.*+?^${}()|[\]\\]/g,
-                    "\\$&"
-                );
-
-                // Match unqualified calls only.
-                // Ignore calls already preceded by a dot.
-                const callPattern = new RegExp(
-                    `(?<![\\w$.])${escapedMethodName}\\s*\\(`,
-                    "g"
-                );
-
-                correctedCode = correctedCode.replace(
-                    callPattern,
-                    (match, offset, fullText) => {
-                        const lineStart =
-                            fullText.lastIndexOf("\n", offset - 1) + 1;
-
-                        const linePrefix = fullText.slice(
-                            lineStart,
-                            offset
-                        );
-
-                        // Do not modify method declarations.
-                        const isMethodDeclaration =
-                            /^(?:(?:public|protected|private|static|final|synchronized|abstract|native|strictfp)\s+)*(?:void|boolean|byte|short|int|long|float|double|char|[\w$.[\]<>?,]+)\s+$/.test(
-                                linePrefix.trimStart()
-                            );
-
-                        if (isMethodDeclaration) {
-                            return match;
-                        }
-
-                        return `new ${sourceClassName}().${match}`;
+            projectId: id,
+            files: {
+                source: mainFiles,
+                tests: testFiles,
+                pom: pomExists
+                    ? {
+                        name: "pom.xml",
+                        path: "pom.xml"
                     }
-                );
-            }
-
-            return correctedCode;
-        }
-
-
-
-
-
-        const originalGeneratedCode = generatedTestCode;
-
-        // First, correct unqualified calls to static methods.
-        generatedTestCode = qualifyUnqualifiedStaticCalls(
-            generatedTestCode,
-            sourceCode,
-            className
-        );
-
-        // Then, correct class-qualified calls to instance methods.
-        generatedTestCode = correctClassQualifiedInstanceCalls(
-            generatedTestCode,
-            sourceCode,
-            className
-        );
-
-        // Finally, correct unqualified calls to instance methods.
-        generatedTestCode = qualifyUnqualifiedInstanceCalls(
-            generatedTestCode,
-            sourceCode,
-            className
-        );
-
-        if (generatedTestCode !== originalGeneratedCode) {
-            console.log(
-                "[JavTes] Automatically corrected generated method calls."
-            );
-
-            console.log(
-                "[JavTes] Corrected generated test code:",
-                generatedTestCode
-            );
-        }
-
-
-        if (generatedTestCode !== originalGeneratedCode) {
-            console.log(
-                "[JavTes] Automatically corrected generated method calls."
-            );
-
-            console.log(
-                "[JavTes] Corrected generated test code:",
-                generatedTestCode
-            );
-        }
-
-
-
-
-
-
-
-        // Reject empty AI responses.
-        if (!generatedTestCode) {
-            return res.status(502).json({
-                success: false,
-                message: "The AI model returned empty test code."
-            });
-        }
-        console.log("[JavTes] Ollama done_reason:", aiResponse.data.done_reason);
-        console.log("[JavTes] Generated code length:", generatedTestCode.length);
-        console.log("[JavTes] Generated code ending:", generatedTestCode.slice(-200));
-
-
-        // Reject output that was cut off by the generation limit.
-        if (
-            aiResponse.data.done_reason === "length" ||
-            !generatedTestCode.endsWith("}")
-        ) {
-            return res.status(502).json({
-                success: false,
-                message: "The AI response appears incomplete. Please generate again."
-            });
-        }
-
-        // Check that the expected test class exists.
-        const expectedTestClass = className + "Test";
-
-        const classDeclaration = new RegExp(
-            "\\bclass\\s+" + expectedTestClass + "\\b"
-        );
-
-        if (!classDeclaration.test(generatedTestCode)) {
-            return res.status(502).json({
-                success: false,
-                message: "The AI generated an incorrect test class name."
-            });
-        }
-
-        // Check that JUnit 5 tests are present.
-
-        // Check that JUnit 5 test annotations are present.
-
-        const hasJUnit5Annotation =
-            /@(?:org\.junit\.jupiter\.api\.)?Test\b/.test(generatedTestCode);
-
-        const hasTestClass =
-            /\bclass\s+\w+/.test(generatedTestCode);
-
-        if (!hasJUnit5Annotation || !hasTestClass) {
-            return res.status(502).json({
-                success: false,
-                message: "The AI generated an invalid JUnit 5 test class."
-            });
-        }
-
-
-        // Reject Java built-in assert statements.
-        if (/\bassert\s+(?!Equals\b|True\b|False\b|Null\b|Throws\b)/.test(generatedTestCode)) {
-            return res.status(502).json({
-                success: false,
-                message: "Generated tests contain Java's built-in assert keyword. Please generate again."
-            });
-        }
-
-        // Require at least one JUnit assertion method.
-        const junitAssertionPattern =
-            /\bassert(?:Equals|NotEquals|True|False|Null|NotNull|Throws|DoesNotThrow|Same|NotSame|ArrayEquals|IterableEquals)\s*\(/;
-
-
-
-        function findDuplicateTestMethods(testCode) {
-            const methodPattern =
-                /@Test\s+(?:public\s+)?(?:void|[\w<>[\]]+)\s+(\w+)\s*\(/g;
-
-            const methodNames = [];
-            const duplicates = [];
-            let match;
-
-            while ((match = methodPattern.exec(testCode)) !== null) {
-                const methodName = match[1];
-
-                if (methodNames.includes(methodName)) {
-                    duplicates.push(methodName);
-                } else {
-                    methodNames.push(methodName);
-                }
-            }
-
-            return {
-                valid: duplicates.length === 0,
-                duplicates
-            };
-        }
-
-
-
-
-
-        function validateJUnitImports(testCode) {
-            // Check whether @Test is used.
-            const usesTestAnnotation =
-                /@(?:org\.junit\.jupiter\.api\.)?Test\b/.test(testCode);
-
-            // Check explicit or wildcard JUnit imports.
-            const hasTestImport =
-                /import\s+org\.junit\.jupiter\.api\.Test\s*;/.test(testCode);
-
-            const hasJUnitWildcardImport =
-                /import\s+org\.junit\.jupiter\.api\.\*\s*;/.test(testCode);
-
-            // Fully qualified annotation does not require an import.
-            const usesFullyQualifiedTest =
-                /@org\.junit\.jupiter\.api\.Test\b/.test(testCode);
-
-            // Assertions supported by this validator.
-            const assertionMethods = [
-                "assertEquals",
-                "assertNotEquals",
-                "assertTrue",
-                "assertFalse",
-                "assertNull",
-                "assertNotNull",
-                "assertThrows",
-                "assertDoesNotThrow",
-                "assertSame",
-                "assertNotSame",
-                "assertArrayEquals",
-                "assertIterableEquals"
-            ];
-
-            // Detect unqualified assertion calls only.
-            const usedAssertions = assertionMethods.filter(method =>
-                new RegExp(`(?<![.\\w])${method}\\s*\\(`).test(testCode)
-            );
-
-            // Check static wildcard import.
-            const hasWildcardAssertionImport =
-                /import\s+static\s+org\.junit\.jupiter\.api\.Assertions\.\*\s*;/.test(testCode);
-
-            // Check individual static imports.
-            const missingAssertionImports = usedAssertions.filter(method =>
-                !hasWildcardAssertionImport &&
-                !new RegExp(
-                    `import\\s+static\\s+org\\.junit\\.jupiter\\.api\\.Assertions\\.${method}\\s*;`
-                ).test(testCode)
-            );
-
-            // Fully qualified assertion calls do not need static imports.
-            const validTestImport =
-                !usesTestAnnotation ||
-                usesFullyQualifiedTest ||
-                hasTestImport ||
-                hasJUnitWildcardImport;
-
-            return {
-                valid:
-                    validTestImport &&
-                    missingAssertionImports.length === 0,
-
-                hasTestImport:
-                    hasTestImport || hasJUnitWildcardImport || usesFullyQualifiedTest,
-
-                missingAssertionImports
-            };
-        }
-
-
-
-
-        if (!junitAssertionPattern.test(generatedTestCode)) {
-            return res.status(502).json({
-                success: false,
-                message: "Generated tests do not contain valid JUnit assertion methods. Please generate again."
-            });
-        }
-
-
-
-
-        console.log(
-            "[JavTes] Initial generated test code:",
-            generatedTestCode
-        );
-
-        // Check JUnit imports.
-        let importValidation = validateJUnitImports(generatedTestCode);
-
-        // Automatically repair missing assertion imports.
-        if (
-            !importValidation.valid &&
-            importValidation.missingAssertionImports?.length > 0
-        ) {
-            const missingImports = importValidation.missingAssertionImports
-                .map(method =>
-                    `import static org.junit.jupiter.api.Assertions.${method};`
-                )
-                .join("\n");
-
-            const packageMatch = generatedTestCode.match(
-                /^\s*package\s+[\w.]+\s*;\s*/m
-            );
-
-            if (packageMatch) {
-                generatedTestCode = generatedTestCode.replace(
-                    packageMatch[0],
-                    `${packageMatch[0]}\n${missingImports}\n`
-                );
-            } else {
-                generatedTestCode = `${missingImports}\n\n${generatedTestCode}`;
-            }
-
-            console.log(
-                "[JavTes] Automatically added missing assertion imports:",
-                importValidation.missingAssertionImports
-            );
-
-            // Validate again after repair.
-            importValidation = validateJUnitImports(generatedTestCode);
-        }
-
-        console.log(
-            "[JavTes] Final import validation:",
-            importValidation
-        );
-
-        // Reject the generated test if imports are still invalid.
-        if (!importValidation.valid) {
-            return res.status(502).json({
-                success: false,
-                message: "Generated tests contain missing JUnit imports.",
-                importValidation
-            });
-        }
-
-
-
-        // Check package consistency.
-        const generatedPackageMatch = generatedTestCode.match(
-            /^\s*package\s+([\w.]+)\s*;/m
-        );
-
-        const generatedPackage = generatedPackageMatch
-            ? generatedPackageMatch[1]
-            : null;
-
-        if (generatedPackage !== expectedPackage) {
-            return res.status(502).json({
-                success: false,
-                message: "The generated test package does not match the source package."
-            });
-        }
-
-
-        // Build the expected test file path.
-        const testPackagePath = expectedPackage
-            ? expectedPackage.replace(/\./g, "/") + "/"
-            : "";
-
-        const testRelativePath =
-            "src/test/java/" +
-            testPackagePath +
-            expectedTestClass +
-            ".java";
-
-        // Compile and execute generated tests in a temporary project copy.
-        const validation = await validateGeneratedTests(
-            projectRoot,
-            testRelativePath,
-            generatedTestCode
-        );
-
-
-        function extractMavenFailureSummary(output = "", errorOutput = "", testCode = "") {
-            const combinedOutput = `${output}\n${errorOutput}`;
-            const lines = combinedOutput.split(/\r?\n/);
-
-            // Extract assertion failures.
-            const assertionFailures = [];
-
-            for (let i = 0; i < lines.length; i++) {
-                const match = lines[i].match(
-                    /expected:\s*<([^>]*)>\s*but was:\s*<([^>]*)>/i
-                );
-
-                if (match) {
-                    assertionFailures.push({
-                        expected: match[1],
-                        actual: match[2]
-                    });
-                }
-            }
-
-            // Extract stack-trace locations belonging to JUnit test methods.
-            const testLocations = [];
-            const locationPattern =
-                /^\s*at\s+([\w.$]+Test)\.(\w+)\(([^():]+\.java):(\d+)\)/gm;
-
-            let locationMatch;
-
-            while ((locationMatch = locationPattern.exec(combinedOutput)) !== null) {
-                testLocations.push({
-                    testClass: locationMatch[1],
-                    testMethod: locationMatch[2],
-                    file: locationMatch[3],
-                    line: Number(locationMatch[4])
+                    : null
+            },
+            totalSourceFiles: mainFiles.length,
+            totalTestFiles: testFiles.length
+        });
+
+    } catch (error) {
+        console.error("[JavTes] Get project files error:", error);
+
+        return res.status(500).json({
+            success: false,
+            message: "Failed to retrieve project files.",
+            error: error.message
+        });
+    }
+});
+
+
+// ==========================================
+// GET PROJECT FILE CONTENT
+// GET /api/projects/:id/files/content
+// ==========================================
+
+router.get(
+    "/:id/files/content",
+    async (req, res) => {
+        try {
+            const { id } = req.params;
+            const requestedPath = req.query.path;
+
+            if (!isValidObjectId(id)) {
+                return res.status(400).json({
+                    success: false,
+                    message: "Invalid project ID."
                 });
             }
 
-            // Extract nearby source code for each failing test.
-            const testLines = testCode.split(/\r?\n/);
-            const failingTests = [];
-            const seenLocations = new Set();
-
-            for (let i = 0; i < testLocations.length; i++) {
-                const location = testLocations[i];
-
-                const key = `${location.testClass}:${location.testMethod}:${location.line}`;
-
-                if (seenLocations.has(key)) {
-                    continue;
-                }
-
-                seenLocations.add(key);
-
-                const start = Math.max(0, location.line - 4);
-                const end = Math.min(testLines.length, location.line + 3);
-
-                const sourceContext = testLines
-                    .slice(start, end)
-                    .map((line, index) => `${start + index + 1}: ${line}`)
-                    .join("\n");
-
-                failingTests.push({
-                    testClass: location.testClass,
-                    testMethod: location.testMethod,
-                    file: location.file,
-                    line: location.line,
-                    assertion: assertionFailures[i] || null,
-                    sourceContext
+            if (
+                typeof requestedPath !== "string" ||
+                !requestedPath.trim()
+            ) {
+                return res.status(400).json({
+                    success: false,
+                    message: "A file path is required."
                 });
             }
 
-            // Extract concise Maven test-result lines.
-            const testResultLines = lines.filter(line =>
-                /\[ERROR\].*(Tests run:|Failures:|Errors:)|\[INFO\].*Tests run:/i.test(line)
+            const project = await Project.findById(id);
+
+            if (!project) {
+                return res.status(404).json({
+                    success: false,
+                    message: "Project not found."
+                });
+            }
+
+            if (project.sourceType !== "uploaded") {
+                return res.status(400).json({
+                    success: false,
+                    message: "This project does not contain uploaded source files."
+                });
+            }
+
+            const { projectRoot } = await resolveImportedProject(
+                project
             );
 
-            return [
-                "STRUCTURED MAVEN FAILURE REPORT:",
-                "",
-                "TEST RESULTS:",
-                testResultLines.join("\n") || "No test-result summary found.",
-                "",
-                "FAILING TESTS:",
-                failingTests.length
-                    ? JSON.stringify(failingTests, null, 2)
-                    : "No JUnit test failure locations could be extracted.",
-                "",
-                "ASSERTION FAILURES:",
-                assertionFailures.length
-                    ? JSON.stringify(assertionFailures, null, 2)
-                    : "No expected/actual assertion values found.",
-                "",
-                "REPAIR INSTRUCTIONS:",
-                "1. Identify the exact failing test and its input values.",
-                "2. Trace those inputs through the original production source.",
-                "3. Evaluate conditional branches in their original execution order.",
-                "4. Correct the expected values without changing production code.",
-                "5. Preserve test inputs and passing tests."
-            ].join("\n");
-        }
+            // ----------------------------------
+            // Normalize and restrict requested path
+            // ----------------------------------
 
-        // Validate generated tests and allow one AI-assisted repair.
-        // Never copy Maven's actual runtime output into expected values.
-        let finalValidation = validation;
-        let repairAttempted = false;
-
-        if (!validation.passed) {
-            repairAttempted = true;
+            let normalizedPath;
 
             try {
-                console.log(
-                    "[JavTes] Initial Maven validation failed. Starting AI repair."
+                normalizedPath = normalizeEntryName(
+                    requestedPath
                 );
+            } catch (error) {
+                return res.status(400).json({
+                    success: false,
+                    message: "Invalid file path."
+                });
+            }
 
-                const rawMavenDiagnostics = (
-                    (validation.output || "") +
-                    "\n" +
-                    (validation.errorOutput || "")
-                ).slice(-8000);
+            const isPomFile = normalizedPath === "pom.xml";
 
-                const structuredMavenDiagnostics =
-                    extractMavenFailureSummary(
-                        validation.output || "",
-                        validation.errorOutput || "",
-                        generatedTestCode
-                    );
+            const isJavaSourceFile =
+                normalizedPath.startsWith("src/main/java/") ||
+                normalizedPath.startsWith("src/test/java/");
 
-                const mavenDiagnostics = [
-                    "RAW MAVEN OUTPUT:",
-                    rawMavenDiagnostics,
-                    "",
-                    structuredMavenDiagnostics
-                ].join("\n").slice(-12000);
+            if (
+                !isPomFile &&
+                !isJavaSourceFile
+            ) {
+                return res.status(400).json({
+                    success: false,
+                    message: "Only pom.xml and Java source/test files can be viewed."
+                });
+            }
 
-                console.log(
-                    "[JavTes] Structured Maven diagnostics:",
-                    structuredMavenDiagnostics
+            if (
+                isJavaSourceFile &&
+                !normalizedPath.toLowerCase().endsWith(".java")
+            ) {
+                return res.status(400).json({
+                    success: false,
+                    message: "Only Java files can be viewed."
+                });
+            }
+
+            // ----------------------------------
+            // Verify file and prevent symlink access
+            // ----------------------------------
+
+            const {
+                fullPath,
+                stats
+            } = await verifyRegularFile(
+                projectRoot,
+                normalizedPath
+            );
+
+            if (stats.size > MAX_SOURCE_FILE_SIZE) {
+                return res.status(413).json({
+                    success: false,
+                    message: "File exceeds the 200 KB viewing limit."
+                });
+            }
+
+            // ----------------------------------
+            // Read file
+            // ----------------------------------
+
+            const content = await fs.readFile(
+                fullPath,
+                "utf8"
+            );
+
+            return res.status(200).json({
+                success: true,
+                path: normalizedPath,
+                name: path.basename(normalizedPath),
+                content,
+                size: stats.size
+            });
+
+        } catch (error) {
+            console.error(
+                "[JavTes] Get file content error:",
+                error
+            );
+
+            if (error.code === "ENOENT") {
+                return res.status(404).json({
+                    success: false,
+                    message: "File not found."
+                });
+            }
+
+            return res.status(500).json({
+                success: false,
+                message: "Failed to read file content.",
+                error: error.message
+            });
+        }
+    }
+);
+
+
+// ==========================================
+// END OF PART 3
+// ==========================================
+
+
+
+// ==========================================
+// GENERATE AI TESTS
+// POST /api/projects/:id/generate-tests
+// ==========================================
+
+router.post(
+    "/:id/generate-tests",
+    async (req, res) => {
+        try {
+            const { id } = req.params;
+            const { filePath } = req.body;
+
+            // ----------------------------------
+            // Validate project ID
+            // ----------------------------------
+
+            if (!isValidObjectId(id)) {
+                return res.status(400).json({
+                    success: false,
+                    message: "Invalid project ID."
+                });
+            }
+
+            if (
+                typeof filePath !== "string" ||
+                !filePath.trim()
+            ) {
+                return res.status(400).json({
+                    success: false,
+                    message: "Java source file path is required."
+                });
+            }
+
+            // ----------------------------------
+            // Retrieve project
+            // ----------------------------------
+
+            const project = await Project.findById(id);
+
+            if (!project) {
+                return res.status(404).json({
+                    success: false,
+                    message: "Project not found."
+                });
+            }
+
+            if (project.sourceType !== "uploaded") {
+                return res.status(400).json({
+                    success: false,
+                    message: "Test generation requires an uploaded Java project."
+                });
+            }
+
+            const { projectRoot } = await resolveImportedProject(
+                project
+            );
+
+            // ----------------------------------
+            // Validate source path
+            // ----------------------------------
+
+            let normalizedSourcePath;
+
+            try {
+                normalizedSourcePath = normalizeEntryName(
+                    filePath
                 );
+            } catch (error) {
+                return res.status(400).json({
+                    success: false,
+                    message: "Invalid Java source file path."
+                });
+            }
 
-               
-const repairPrompt = [
-    "You are a Java JUnit 5 test repair engine.",
-    "",
-    "Your task is to correct failing test assertions using the original production source code.",
-    "",
-    "STRICT RULES:",
-    "1. The original production source code is the only source of truth.",
-    "2. Never use Maven's actual output as an expected value.",
-    "3. Never modify production source code.",
-    "4. Preserve all existing test inputs.",
-    "5. Preserve meaningful test cases.",
-    "6. Do not create duplicate test methods.",
-    "7. Use JUnit Jupiter 5.",
-    "8. Use assertThrows for expected exceptions.",
-    "9. Return the complete corrected test class.",
-    "10. Return Java source code only. No Markdown fences or explanations.",
-    "",
-    "CALCULATION PROCEDURE:",
-    "11. Inspect every assertion in the current generated test class.",
-    "12. Extract the exact arguments passed to each production method.",
-    "13. Match those arguments to the production method parameters.",
-    "14. Evaluate the original if/else conditions in their exact execution order.",
-    "15. Calculate the result using the exact selected branch.",
-    "16. Recalculate every assertion, including assertions in methods that currently pass.",
-    "17. Correct every incorrect expected value.",
-    "18. Do not assume that similar test names have similar expected values.",
-    "19. Do not infer input values from comments. Read the actual method call.",
-    "20. Check every expected value against its actual method arguments before returning.",
-    "",
-    "IMPORTANT:",
-    "A test method name does not determine its expected value.",
-    "The actual arguments passed to the production method determine the result.",
-    "Do not reuse an expected value from another test.",
-    "",
-    "ORIGINAL PRODUCTION SOURCE:",
-    sourceCode,
-    "",
-    "CURRENT GENERATED TEST CLASS:",
-    generatedTestCode,
-    "",
-    "MAVEN VALIDATION DIAGNOSTICS:",
-    mavenDiagnostics,
-    "",
-    "Return the complete corrected Java test class now."
-].join("\n");
+            if (
+                !normalizedSourcePath.startsWith("src/main/java/") ||
+                !normalizedSourcePath.toLowerCase().endsWith(".java")
+            ) {
+                return res.status(400).json({
+                    success: false,
+                    message: "Select a Java file inside src/main/java."
+                });
+            }
 
+            const {
+                fullPath: sourceFilePath,
+                stats: sourceStats
+            } = await verifyRegularFile(
+                projectRoot,
+                normalizedSourcePath
+            );
 
-                const repairResponse = await axios.post(
-                    `${ollamaUrl}/api/generate`,
+            if (sourceStats.size > MAX_SOURCE_FILE_SIZE) {
+                return res.status(413).json({
+                    success: false,
+                    message: "Source file exceeds the 200 KB limit."
+                });
+            }
+
+            const sourceCode = await fs.readFile(
+                sourceFilePath,
+                "utf8"
+            );
+
+            if (!sourceCode.trim()) {
+                return res.status(400).json({
+                    success: false,
+                    message: "The selected Java source file is empty."
+                });
+            }
+
+            // ----------------------------------
+            // Extract package and class name
+            // ----------------------------------
+
+            const packageMatch = sourceCode.match(
+                /^\s*package\s+([\w.]+)\s*;/m
+            );
+
+            const packageName = packageMatch
+                ? packageMatch[1]
+                : "";
+
+            const classMatch = sourceCode.match(
+                /\b(?:public\s+)?(?:abstract\s+)?(?:final\s+)?class\s+([A-Za-z_$][\w$]*)\b/
+            );
+
+            if (!classMatch) {
+                return res.status(400).json({
+                    success: false,
+                    message: "Could not identify a Java class in the selected source file."
+                });
+            }
+
+            const className = classMatch[1];
+
+            const testClassName = `${className}Test`;
+
+            // ----------------------------------
+            // Prepare expected test path
+            // ----------------------------------
+
+            const packagePath = packageName
+                ? packageName.replace(/\./g, "/")
+                : "";
+
+            const testRelativePath = path.posix.join(
+                "src/test/java",
+                packagePath,
+                `${testClassName}.java`
+            );
+
+            // ----------------------------------
+            // Ollama configuration
+            // ----------------------------------
+
+            const ollamaBaseUrl = (
+                process.env.OLLAMA_BASE_URL ||
+                "http://127.0.0.1:11434"
+            ).replace(/\/+$/, "");
+
+            const ollamaModel =
+                process.env.OLLAMA_MODEL ||
+                "qwen2.5-coder:1.5b";
+
+            // ----------------------------------
+            // Test generation prompt
+            // ----------------------------------
+
+            const generationPrompt = `
+You are an experienced Java software testing engineer.
+
+Your task is to generate a reliable JUnit 5 test class for the supplied Java source code.
+
+TARGET CLASS:
+${className}
+
+TARGET PACKAGE:
+${packageName || "(default package)"}
+
+REQUIRED TEST CLASS:
+${testClassName}
+
+SOURCE FILE:
+${normalizedSourcePath}
+
+JAVA SOURCE CODE:
+${sourceCode}
+
+STRICT REQUIREMENTS:
+
+1. Generate a complete Java test class named ${testClassName}.
+
+2. Preserve the original package:
+${packageName
+                    ? `package ${packageName};`
+                    : "Do not add a package declaration."}
+
+3. Use JUnit 5.
+
+4. Include this explicit import:
+import org.junit.jupiter.api.Test;
+
+5. Include appropriate JUnit assertions, such as:
+   - assertEquals
+   - assertTrue
+   - assertFalse
+   - assertNull
+   - assertNotNull
+   - assertThrows
+
+6. Test only methods and constructors that actually exist in the source code.
+
+7. Do not invent methods, parameters, constructors, or fields.
+8. Determine whether each target method is static or non-static
+   by inspecting its actual method declaration.
+
+   - For static methods, call them using the class name.
+     Example: ClassName.methodName(...)
+
+   - For non-static methods, create an instance of the target class
+     and call the method using that instance.
+     Example:
+     ClassName object = new ClassName();
+     object.methodName(...)
+
+   - NEVER call a non-static method using the class name.
+
+   - Use only constructors that actually exist and are accessible.
+
+9. Before writing each test, trace the relevant execution path
+   through the actual source implementation.
+
+   - Calculate the expected result manually.
+   - Follow the actual condition order.
+   - Apply the correct arithmetic and return statements.
+   - Check thresholds, operation order, rounding, and default values
+     exactly as implemented.
+   - Base expected values on executable source code, not method names,
+     comments, or assumed business rules.
+   - Do not assume behavior based only on method or variable names.
+   - Do not invent expected values.
+
+10. Ensure each test method checks a distinct meaningful scenario.
+    Avoid duplicate tests with identical inputs and expected behavior.
+
+11. Analyze the actual source implementation before choosing expected values.
+
+12. Calculate expected results independently from the implementation logic.
+   Do not simply call the method under test to obtain the expected result.
+
+12. Cover meaningful execution paths:
+    - normal inputs
+    - boundary inputs
+    - invalid inputs where applicable
+    - conditional branches
+    - important return values
+    - exception behavior where applicable
+
+14. Use approximately 5 to 8 meaningful test methods when the class complexity supports it.
+    Do not create meaningless tests just to reach a number.
+
+15. Use valid Java syntax and correct method signatures.
+
+16. Use static imports for JUnit assertions if appropriate.
+
+17. If testing double values, use a suitable delta with assertEquals.
+
+18. Do not use Java's built-in assert keyword.
+
+19. Do not include Markdown code fences.
+
+20. Do not include explanations, comments, or text outside the Java code.
+
+21. Do not generate duplicate test method names.
+
+22. Do not use methods or fields that are not accessible from the test class.
+
+23. Do not modify the production source code.
+
+OUTPUT:
+Return only the complete Java source code for ${testClassName}.
+`;
+
+            // ----------------------------------
+            // Call Ollama
+            // ----------------------------------
+
+            let ollamaResponse;
+
+            try {
+                ollamaResponse = await axios.post(
+                    `${ollamaBaseUrl}/api/generate`,
                     {
-                        model,
-                        prompt: repairPrompt,
+                        model: ollamaModel,
+                        prompt: generationPrompt,
                         stream: false,
                         options: {
                             temperature: 0.1,
-                            num_predict: 3000,
+                            num_predict: 2000,
                             repeat_penalty: 1.15,
                             top_k: 30,
                             top_p: 0.8
@@ -2277,578 +1907,999 @@ const repairPrompt = [
                         timeout: 180000
                     }
                 );
-
-                let repairedTestCode =
-                    repairResponse.data.response?.trim() || "";
-
-                repairedTestCode = repairedTestCode
-                    .replace(/^```(?:java)?\s*/i, "")
-                    .replace(/\s*```$/, "")
-                    .trim();
-
-                if (
-                    !repairedTestCode ||
-                    repairResponse.data.done_reason === "length" ||
-                    !repairedTestCode.endsWith("}")
-                ) {
-                    throw new Error(
-                        "AI repair returned empty or incomplete Java code."
-                    );
-                }
-
-                // Validate the expected test class.
-                const repairedClassPattern = new RegExp(
-                    "\\bclass\\s+" + expectedTestClass + "\\b"
-                );
-
-                if (!repairedClassPattern.test(repairedTestCode)) {
-                    throw new Error(
-                        "AI repair returned an incorrect test class name."
-                    );
-                }
-
-                // Validate JUnit annotations and assertions.
-                if (
-                    !/@(?:org\.junit\.jupiter\.api\.)?Test\b/.test(
-                        repairedTestCode
-                    ) ||
-                    !junitAssertionPattern.test(repairedTestCode)
-                ) {
-                    throw new Error(
-                        "AI repair returned an invalid JUnit test class."
-                    );
-                }
-
-                // Validate imports.
-                const repairedImportValidation =
-                    validateJUnitImports(repairedTestCode);
-
-                if (!repairedImportValidation.valid) {
-                    throw new Error(
-                        "AI repair returned missing JUnit imports."
-                    );
-                }
-
-                // Reject duplicate test methods.
-                const repairedDuplicateValidation =
-                    findDuplicateTestMethods(repairedTestCode);
-
-                if (!repairedDuplicateValidation.valid) {
-                    throw new Error(
-                        "AI repair returned duplicate test methods: " +
-                        repairedDuplicateValidation.duplicates.join(", ")
-                    );
-                }
-
-
-
-
-
-// Ensure AI repair does not silently delete existing tests.
-const originalTestMethods =
-    extractTestMethodNames(generatedTestCode);
-
-const repairedTestMethods =
-    extractTestMethodNames(repairedTestCode);
-
-const removedTestMethods = originalTestMethods.filter(
-    methodName => !repairedTestMethods.includes(methodName)
-);
-
-if (removedTestMethods.length > 0) {
-    throw new Error(
-        "AI repair removed existing test methods: " +
-        removedTestMethods.join(", ")
-    );
-}
-
-
-
-
-
-
-function extractTestMethodNames(testCode) {
-    const methodPattern =
-        /@(?:org\.junit\.jupiter\.api\.)?Test\s+(?:(?:public|protected|private)\s+)?(?:void|[\w<>[\]]+)\s+(\w+)\s*\(/g;
-
-    return [
-        ...new Set(
-            [...testCode.matchAll(methodPattern)]
-                .map(match => match[1])
-        )
-    ];
-}
-
-
-
-
-
-
-
-                // Validate package consistency.
-                const repairedPackageMatch = repairedTestCode.match(
-                    /^\s*package\s+([\w.]+)\s*;/m
-                );
-
-                const repairedPackage = repairedPackageMatch
-                    ? repairedPackageMatch[1]
-                    : null;
-
-                if (repairedPackage !== expectedPackage) {
-                    throw new Error(
-                        "AI repair returned an incorrect package declaration."
-                    );
-                }
-
-                console.log(
-                    "[JavTes] AI repaired test code:",
-                    repairedTestCode
-                );
-
-                // Run Maven again using the repaired test class.
-                const repairedValidation =
-                    await validateGeneratedTests(
-                        projectRoot,
-                        testRelativePath,
-                        repairedTestCode
-                    );
-
-                if (!repairedValidation.passed) {
-                    throw new Error(
-                        "AI-repaired tests still failed Maven validation."
-                    );
-                }
-
-                generatedTestCode = repairedTestCode;
-                finalValidation = repairedValidation;
-
-                console.log(
-                    "[JavTes] AI repair Maven validation:",
-                    finalValidation.passed,
-                    finalValidation.exitCode
-                );
-
-            } catch (repairError) {
+            } catch (error) {
                 console.error(
-                    "[JavTes] AI repair failed:",
-                    repairError.message
+                    "[JavTes] Ollama generation error:",
+                    error.message
                 );
 
-                finalValidation = {
-                    ...validation,
-                    passed: false,
-                    repairError: repairError.message
-                };
-            }
-        }
-
-
-
-        // Reject the result if both initial generation and repair fail.
-        if (!finalValidation.passed) {
-            return res.status(422).json({
-                success: false,
-                message: repairAttempted
-                    ? "Generated tests failed validation after one repair attempt."
-                    : "Generated tests failed Maven validation.",
-                repairAttempted,
-                validation: {
-                    passed: false,
-                    exitCode: finalValidation.exitCode,
-                    output: finalValidation.output,
-                    errorOutput: finalValidation.errorOutput,
-                    repairError: finalValidation.repairError || null,
-                },
-                generatedTestCode,
-                model
-            });
-        }
-
-
-
-
-        res.json({
-            success: true,
-            message: "JUnit test code generated and passed Maven validation!",
-            sourceFile: relativePath,
-            testFileName: className + "Test.java",
-            generatedTestCode,
-            model,
-            repairAttempted,
-            validation: {
-                passed: true,
-                exitCode: finalValidation.exitCode
-            }
-        });
-
-
-
-
-    } catch (error) {
-        console.error(
-            "AI test generation error:",
-            error.response?.data || error.message
-        );
-
-        res.status(
-            error.code === "ECONNABORTED" ? 504 : 500
-        ).json({
-            success: false,
-            message:
-                error.code === "ECONNABORTED"
-                    ? "AI generation timed out. Please try again."
-                    : error.response?.data?.error ||
-                    error.message ||
-                    "Unable to generate JUnit tests."
-        });
-    }
-});
-
-
-// ==========================================
-// 10. SAVE GENERATED JUNIT TESTS
-// ==========================================
-
-router.post("/:id/save-tests", async (req, res) => {
-    try {
-        const {
-            filePath,
-            generatedTestCode,
-            overwrite = false
-        } = req.body;
-
-        // Validate project ID
-        if (!mongoose.isValidObjectId(req.params.id)) {
-            return res.status(400).json({
-                success: false,
-                message: "Invalid project ID."
-            });
-        }
-
-        // Validate source file path
-        if (typeof filePath !== "string") {
-            return res.status(400).json({
-                success: false,
-                message: "Source Java file path is required."
-            });
-        }
-
-        const relativeSourcePath = normalizeEntryName(filePath);
-
-        if (!/^src\/main\/java\/.+\.java$/.test(relativeSourcePath)) {
-            return res.status(403).json({
-                success: false,
-                message: "Only Java source files from src/main/java are allowed."
-            });
-        }
-
-        // Validate generated code
-        if (
-            typeof generatedTestCode !== "string" ||
-            !generatedTestCode.trim() ||
-            Buffer.byteLength(generatedTestCode, "utf8") > 200 * 1024
-        ) {
-            return res.status(400).json({
-                success: false,
-                message: "Generated test code is empty or exceeds the 200 KB limit."
-            });
-        }
-
-        if (typeof overwrite !== "boolean") {
-            return res.status(400).json({
-                success: false,
-                message: "Invalid overwrite option."
-            });
-        }
-
-        // Find project
-        const project = await Project.findById(req.params.id);
-
-        if (!project) {
-            return res.status(404).json({
-                success: false,
-                message: "Project not found."
-            });
-        }
-
-        // Resolve project directory
-        const projectRoot = resolveImportedProject(project);
-
-        // Verify the original source file
-        const sourcePath = getSafeDestination(
-            projectRoot,
-            relativeSourcePath
-        );
-
-        const sourceInfo = await fs.lstat(sourcePath);
-
-        if (!sourceInfo.isFile() || sourceInfo.isSymbolicLink()) {
-            return res.status(400).json({
-                success: false,
-                message: "The selected source file is invalid."
-            });
-        }
-
-        const sourceCode = await fs.readFile(sourcePath, "utf8");
-
-        // Determine the expected test class name
-        const className = path.posix.basename(
-            relativeSourcePath,
-            ".java"
-        );
-
-        if (!/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(className)) {
-            return res.status(400).json({
-                success: false,
-                message: "Invalid Java class filename."
-            });
-        }
-
-        const expectedTestClass = className + "Test";
-
-        // Verify the generated test class declaration
-        const escapedClassName = expectedTestClass.replace(
-            /[.*+?^${}()|[\]\\]/g,
-            "\\$&"
-        );
-
-        const classDeclaration = new RegExp(
-            "\\bclass\\s+" + escapedClassName + "\\b"
-        );
-
-        if (!classDeclaration.test(generatedTestCode)) {
-            return res.status(400).json({
-                success: false,
-                message: "Generated test class name does not match the expected filename."
-            });
-        }
-
-        // Verify JUnit 5 declarations
-
-        // Verify JUnit 5 test annotations.
-
-        const hasJUnit5Annotation =
-            /@(?:org\.junit\.jupiter\.api\.)?Test\b/.test(generatedTestCode);
-
-        const hasTestClass =
-            /\bclass\s+\w+/.test(generatedTestCode);
-
-        if (!hasJUnit5Annotation || !hasTestClass) {
-            return res.status(400).json({
-                success: false,
-                message: "Generated code does not contain a valid JUnit 5 test class."
-            });
-        }
-
-
-        // Verify package consistency
-        const sourcePackageMatch = sourceCode.match(
-            /^\s*package\s+([\w.]+)\s*;/m
-        );
-
-        const expectedPackage = sourcePackageMatch
-            ? sourcePackageMatch[1]
-            : null;
-
-        const generatedPackageMatch = generatedTestCode.match(
-            /^\s*package\s+([\w.]+)\s*;/m
-        );
-
-        const generatedPackage = generatedPackageMatch
-            ? generatedPackageMatch[1]
-            : null;
-
-        if (generatedPackage !== expectedPackage) {
-            return res.status(400).json({
-                success: false,
-                message: "Generated test package does not match the source package."
-            });
-        }
-
-        // Convert main source path into the corresponding test path
-        const sourceRelativeToMain = path.posix.relative(
-            "src/main/java",
-            relativeSourcePath
-        );
-
-        const packageDirectory = path.posix.dirname(
-            sourceRelativeToMain
-        );
-
-        const testRelativePath = path.posix.join(
-            "src/test/java",
-            packageDirectory,
-            expectedTestClass + ".java"
-        );
-
-        const testPath = getSafeDestination(
-            projectRoot,
-            testRelativePath
-        );
-
-        // Create test package directories
-        await fs.mkdir(path.dirname(testPath), {
-            recursive: true
-        });
-
-        // Check whether a test file already exists
-        let existingFile = false;
-
-        try {
-            const existingInfo = await fs.lstat(testPath);
-
-            if (
-                !existingInfo.isFile() ||
-                existingInfo.isSymbolicLink()
-            ) {
-                return res.status(400).json({
+                return res.status(502).json({
                     success: false,
-                    message: "The destination is not a valid test file."
+                    message: "Failed to generate tests using the local AI model.",
+                    error: error.message
                 });
             }
 
-            existingFile = true;
+            // ----------------------------------
+            // Extract generated code
+            // ----------------------------------
+
+            let generatedTestCode =
+                ollamaResponse.data?.response || "";
+
+            generatedTestCode = generatedTestCode.trim();
+
+            if (!generatedTestCode) {
+                return res.status(422).json({
+                    success: false,
+                    message: "The AI model returned empty test code."
+                });
+            }
+
+
+
+            // Ensure the JUnit 5 @Test annotation is explicitly imported.
+            if (
+                /@Test\b/.test(generatedTestCode) &&
+                !/import\s+org\.junit\.jupiter\.api\.Test\s*;/.test(generatedTestCode)
+            ) {
+                const packageMatch = generatedTestCode.match(
+                    /^package\s+[^;]+;\s*/m
+                );
+
+                if (packageMatch) {
+                    const insertPosition =
+                        packageMatch.index + packageMatch[0].length;
+
+                    generatedTestCode =
+                        generatedTestCode.slice(0, insertPosition) +
+                        "\nimport org.junit.jupiter.api.Test;\n" +
+                        generatedTestCode.slice(insertPosition);
+                } else {
+                    generatedTestCode =
+                        "import org.junit.jupiter.api.Test;\n" +
+                        generatedTestCode;
+                }
+            }
+
+            // Remove Markdown fences if present.
+            generatedTestCode = generatedTestCode
+                .replace(/^```(?:java)?\s*/i, "")
+                .replace(/\s*```$/, "")
+                .trim();
+
+            // ----------------------------------
+            // Detect incomplete generation
+            // ----------------------------------
+
+            const generationDoneReason =
+                ollamaResponse.data?.done_reason || "";
+
+            const hasFinalClosingBrace =
+                generatedTestCode.endsWith("}");
+
+            if (
+                !hasFinalClosingBrace ||
+                generationDoneReason === "length"
+            ) {
+                return res.status(422).json({
+                    success: false,
+                    message: "The AI model returned incomplete Java test code.",
+                    generationDoneReason,
+                    generatedTestCode
+                });
+            }
+
+            // ----------------------------------
+            // Structural validation
+            // ----------------------------------
+
+            const structuralErrors = [];
+
+            const expectedClassPattern = new RegExp(
+                `\\bclass\\s+${testClassName}\\b`
+            );
+
+            if (!expectedClassPattern.test(generatedTestCode)) {
+                structuralErrors.push(
+                    `Expected test class declaration: ${testClassName}`
+                );
+            }
+
+            if (
+                !/@(?:org\.junit\.jupiter\.api\.)?Test\b/.test(
+                    generatedTestCode
+                )
+            ) {
+                structuralErrors.push(
+                    "No JUnit 5 @Test annotation was found."
+                );
+            }
+
+            if (
+                !/import\s+org\.junit\.jupiter\.api\.Test\s*;/.test(
+                    generatedTestCode
+                )
+            ) {
+                structuralErrors.push(
+                    "Missing explicit JUnit 5 Test import."
+                );
+            }
+
+            const assertionPattern =
+                /\bassert(?:Equals|NotEquals|True|False|Null|NotNull|Throws|DoesNotThrow|Same|NotSame|ArrayEquals|IterableEquals|All|Timeout|InstanceOf)\s*\(/;
+
+            if (!assertionPattern.test(generatedTestCode)) {
+                structuralErrors.push(
+                    "No recognized JUnit assertion was found."
+                );
+            }
+
+            if (/\bassert\s*\(/.test(generatedTestCode)) {
+                structuralErrors.push(
+                    "Java assert statements are not allowed."
+                );
+            }
+
+            const generatedPackageMatch =
+                generatedTestCode.match(
+                    /^\s*package\s+([\w.]+)\s*;/m
+                );
+
+            const generatedPackage = generatedPackageMatch
+                ? generatedPackageMatch[1]
+                : "";
+
+            if (generatedPackage !== packageName) {
+                structuralErrors.push(
+                    "Generated test package does not match the source package."
+                );
+            }
+
+            // ----------------------------------
+            // Detect duplicate test methods
+            // ----------------------------------
+
+            function extractTestMethodNames(code) {
+                const names = [];
+
+                const methodPattern =
+                    /@(?:org\.junit\.jupiter\.api\.)?Test\b[\s\S]{0,200}?\b(?:public|protected|private)?\s*(?:static\s+)?void\s+([A-Za-z_$][\w$]*)\s*\(/g;
+
+                let match;
+
+                while (
+                    (match = methodPattern.exec(code)) !== null
+                ) {
+                    names.push(match[1]);
+                }
+
+                return names;
+            }
+
+            const testMethodNames =
+                extractTestMethodNames(generatedTestCode);
+
+            const duplicateTestMethods =
+                testMethodNames.filter(
+                    (methodName, index) =>
+                        testMethodNames.indexOf(methodName) !== index
+                );
+
+            if (duplicateTestMethods.length > 0) {
+                structuralErrors.push(
+                    `Duplicate test methods: ${[
+                        ...new Set(duplicateTestMethods)
+                    ].join(", ")}`
+                );
+            }
+
+            if (testMethodNames.length === 0) {
+                structuralErrors.push(
+                    "No valid JUnit test methods were detected."
+                );
+            }
+
+            if (structuralErrors.length > 0) {
+                return res.status(422).json({
+                    success: false,
+                    message: "Generated tests failed structural validation.",
+                    structuralErrors,
+                    generatedTestCode,
+                    repairAttempted: false
+                });
+            }
+
+            console.log(
+                `[JavTes] Generated ${testClassName} with ${testMethodNames.length} test methods.`
+            );
+
+            // ----------------------------------
+            // END OF PART 4
+            // Maven validation and repair follow
+            // in Part 5.
+            // ----------------------------------
+
+
+            // ==========================================
+            // MAVEN VALIDATION
+            // ==========================================
+
+            let finalValidation = await validateGeneratedTests(
+                projectRoot,
+                testRelativePath,
+                generatedTestCode
+            );
+
+            let repairAttempted = false;
+            let repairError = null;
+
+            console.log(
+                `[JavTes] Initial Maven validation: ${finalValidation.passed ? "PASSED" : "FAILED"
+                }`
+            );
+
+
+            // ==========================================
+            // ONE-TIME AI REPAIR
+            // ==========================================
+
+            if (!finalValidation.passed) {
+                repairAttempted = true;
+
+                console.log(
+                    "[JavTes] Generated tests failed Maven validation. Starting one repair attempt."
+                );
+
+                const validationDiagnostics = `
+MAVEN EXIT CODE:
+${finalValidation.exitCode}
+
+SUREFIRE FAILURE REPORTS:
+${(finalValidation.surefireDiagnostics || "No per-test Surefire report was produced.").slice(0, MAX_REPAIR_REPORT_CHARS)}
+
+MAVEN STANDARD OUTPUT:
+${(finalValidation.output || "").slice(-6000)}
+
+MAVEN ERROR OUTPUT:
+${(finalValidation.errorOutput || "").slice(-6000)}
+
+TIMEOUT:
+${finalValidation.timedOut ? "Yes" : "No"}
+
+OUTPUT LIMIT EXCEEDED:
+${finalValidation.outputExceeded ? "Yes" : "No"}
+`;
+
+
+                const repairPrompt = `
+You are an expert Java developer and JUnit 5 test engineer.
+
+Your task is to FIX the supplied test class using the actual production source code and Maven validation errors.
+
+TARGET PRODUCTION CLASS:
+${className}
+
+REQUIRED TEST CLASS:
+${testClassName}
+
+PACKAGE:
+${packageName || "(default package)"}
+
+PRODUCTION SOURCE:
+${sourceCode}
+
+CURRENT GENERATED TEST CODE:
+${generatedTestCode}
+
+MAVEN VALIDATION DIAGNOSTICS:
+${validationDiagnostics}
+
+MANDATORY REPAIR INSTRUCTIONS:
+
+1. Return one complete, compilable Java JUnit 5 test class.
+
+2. Preserve the exact class name:
+   ${testClassName}
+
+3. Preserve the production package:
+   ${packageName || "(default package)"}
+
+4. Include:
+   import org.junit.jupiter.api.Test;
+   import static org.junit.jupiter.api.Assertions.*;
+
+5. STATIC AND INSTANCE METHODS — MANDATORY COMPILATION FIX:
+
+   Carefully inspect the production source code and the Maven
+   validation diagnostics before modifying the test class.
+
+   For every method mentioned in a Maven compilation error:
+
+   a. Locate its actual declaration in the production source.
+   b. Determine whether it is static or non-static.
+   c. Check every occurrence of that method in the current test code.
+   d. Correct every invalid invocation.
+
+   STATIC METHODS:
+   Call static methods using the declaring class name.
+
+   NON-STATIC METHODS:
+   Call non-static methods through an existing object instance.
+   If no suitable instance exists, create one using an actual
+   accessible production constructor.
+
+   IMPORTANT COMPILER ERROR:
+
+   If Maven reports:
+   "non-static method ... cannot be referenced from a static context"
+
+   You MUST:
+   - Identify the exact method in the error.
+   - Remove the invalid class-name method invocation.
+   - Call the method through a valid object instance.
+   - Check every test method for the same mistake.
+   - Check assertThrows lambdas and other lambda expressions.
+   - Preserve the existing test scenarios and meaningful assertions.
+
+   Example:
+
+   Production declaration:
+   public double calculateFinalPrice(double price, boolean member)
+
+   Incorrect:
+   DiscountCalculator.calculateFinalPrice(price, member)
+
+   Correct:
+   calculator.calculateFinalPrice(price, member)
+
+   Do not change the production method to static.
+   Do not invent constructors or method signatures.
+   Do not return the original faulty invocation.
+
+   SPECIFIC "CANNOT FIND SYMBOL" COMPILATION ERROR:
+
+   If Maven reports:
+   "cannot find symbol: method methodName(...)"
+   "location: class ${testClassName}"
+
+   Check whether methodName is declared in the production source.
+   If it is a non-static production method, this error can mean the
+   test called it without an object receiver. Replace every unqualified
+   invocation with a call through a valid production-class instance.
+   Do not leave calls such as methodName(...) unqualified.
+
+   Inspect the production constructors before choosing the instance.
+   If the class declares no constructors, Java supplies an implicit
+   no-argument constructor unless the source or build uses constructor-
+   generating annotations. If constructors are declared, use only an
+   accessible constructor that is actually available.
+
+6. CONSTRUCTORS:
+   - Use only constructors available in the production source.
+   - Do not invent constructor parameters.
+
+7. EXPECTED VALUES:
+   - Read the actual production implementation before changing any
+     expected value.
+   - For each failed test method, match the method name and its input
+     values from the Surefire report to that test in the current code.
+   - Trace the called production method for those exact inputs,
+     following conditional order, thresholds, arithmetic order,
+     rounding, and returned values.
+   - Independently calculate the result from executable source code;
+     do not infer behavior from method names, comments, test names,
+     or assumed business rules.
+   - Maven assertion diagnostics commonly say
+     "expected: <X> but was: <Y>". X is the current test's expected
+     value and Y is the value returned during that run. Neither value
+     is automatically the correct oracle.
+   - NEVER blindly copy Y ("but was") into the expected assertion.
+     Decide the correct expected value only after tracing the
+     production implementation for the exact test inputs.
+   - Correct failed assertions while preserving their test methods,
+     inputs, scenario intent, and meaningful coverage. Retain tests
+     that already pass and do not weaken or delete assertions merely
+     to make Maven pass.
+   - Correct incorrect expected values in the original tests. Do not
+     modify production source code.
+
+8. COMPILATION:
+   - Fix every compilation error reported by Maven.
+   - Use correct method names, parameters, return types and imports.
+   - Do not use inaccessible fields or methods.
+
+9. TEST COVERAGE:
+   - Preserve meaningful existing test scenarios.
+   - Do not remove valid test methods unnecessarily.
+   - Do not create duplicate test method names.
+   - Avoid redundant tests.
+   - Cover meaningful branches and boundary conditions.
+
+10. ASSERTIONS:
+    - Use JUnit 5 assertions.
+    - Use a suitable delta for double comparisons.
+    - Use assertThrows for expected exceptions.
+    - Never use Java's built-in assert keyword.
+
+11. OUTPUT:
+    - Return the complete Java source code.
+    - Do not use Markdown code fences.
+    - Do not include explanations.
+    - Do not return partial code.
+    - Do not modify production code.
+
+FINAL CHECK BEFORE RESPONDING:
+- Is the Java class complete?
+- Are all braces closed?
+- Are all method calls valid?
+- Are static and instance calls correct?
+- For every failed assertion, did I trace the exact test inputs through
+  the production implementation and independently derive its expected
+  value instead of copying Maven's actual value?
+- Did I preserve passing tests and the failed tests' original scenarios?
+- Are JUnit imports present?
+
+Return ONLY the complete repaired Java source code.
+`;
+
+
+                try {
+                    const repairResponse = await axios.post(
+                        `${ollamaBaseUrl}/api/generate`,
+                        {
+                            model: ollamaModel,
+                            prompt: repairPrompt,
+                            stream: false,
+                            options: {
+                                temperature: 0.1,
+                                num_predict: 3000,
+                                repeat_penalty: 1.15,
+                                top_k: 30,
+                                top_p: 0.8
+                            }
+                        },
+                        {
+                            timeout: 180000
+                        }
+                    );
+
+                    let repairedTestCode =
+                        repairResponse.data?.response || "";
+
+                    repairedTestCode = repairedTestCode.trim();
+
+                    repairedTestCode = repairedTestCode
+                        .replace(/^```(?:java)?\s*/i, "")
+                        .replace(/\s*```$/, "")
+                        .trim();
+
+                    if (!repairedTestCode) {
+                        throw new Error(
+                            "The AI repair response was empty."
+                        );
+                    }
+
+                    if (
+                        repairedTestCode.length > MAX_SOURCE_FILE_SIZE
+                    ) {
+                        throw new Error(
+                            "The repaired test code exceeds the 200 KB limit."
+                        );
+                    }
+
+                    if (
+                        !repairedTestCode.endsWith("}") ||
+                        repairResponse.data?.done_reason === "length"
+                    ) {
+                        throw new Error(
+                            "The repaired Java code appears incomplete."
+                        );
+                    }
+
+                    const invocationRepair =
+                        repairUnqualifiedNonStaticInvocations({
+                            productionSource: sourceCode,
+                            testSource: repairedTestCode,
+                            compilerOutput: [
+                                finalValidation.output,
+                                finalValidation.errorOutput
+                            ].filter(Boolean).join("\n"),
+                            productionClassName: className,
+                            testClassName
+                        });
+
+                    for (const detected of invocationRepair.detected) {
+                        console.log(
+                            `[JavTes] Detected unqualified non-static method invocation: ${detected.methodName} (${detected.callCount} call(s)).`
+                        );
+                    }
+
+                    for (const verified of invocationRepair.verified) {
+                        console.log(
+                            `[JavTes] Verified production method declaration: ${verified.methodName}.`
+                        );
+                    }
+
+                    for (const skipped of invocationRepair.skipped) {
+                        console.warn(
+                            `[JavTes] Skipped deterministic correction for ${skipped.methodName}: ${skipped.reason}`
+                        );
+                    }
+
+                    if (invocationRepair.corrections.length > 0) {
+                        repairedTestCode = invocationRepair.code;
+
+                        for (const correction of invocationRepair.corrections) {
+                            console.log(
+                                `[JavTes] Applied deterministic method invocation correction: ${correction.methodName} (${correction.callCount} call(s)).`
+                            );
+                        }
+                    }
+
+                    // ======================================
+                    // VALIDATE REPAIRED CODE STRUCTURE
+                    // ======================================
+
+                    const repairStructuralErrors = [];
+
+                    const repairedClassPattern = new RegExp(
+                        `\\bclass\\s+${testClassName}\\b`
+                    );
+
+                    if (!repairedClassPattern.test(repairedTestCode)) {
+                        repairStructuralErrors.push(
+                            `Expected class declaration: ${testClassName}`
+                        );
+                    }
+
+                    if (
+                        !/@(?:org\.junit\.jupiter\.api\.)?Test\b/.test(
+                            repairedTestCode
+                        )
+                    ) {
+                        repairStructuralErrors.push(
+                            "No JUnit 5 @Test annotation was found."
+                        );
+                    }
+
+                    if (
+                        !/import\s+org\.junit\.jupiter\.api\.Test\s*;/.test(
+                            repairedTestCode
+                        )
+                    ) {
+                        repairStructuralErrors.push(
+                            "Missing explicit JUnit 5 Test import."
+                        );
+                    }
+
+                    if (!assertionPattern.test(repairedTestCode)) {
+                        repairStructuralErrors.push(
+                            "No recognized JUnit assertion was found."
+                        );
+                    }
+
+                    if (/\bassert\s*\(/.test(repairedTestCode)) {
+                        repairStructuralErrors.push(
+                            "Java assert statements are not allowed."
+                        );
+                    }
+
+                    const repairedPackageMatch =
+                        repairedTestCode.match(
+                            /^\s*package\s+([\w.]+)\s*;/m
+                        );
+
+                    const repairedPackage = repairedPackageMatch
+                        ? repairedPackageMatch[1]
+                        : "";
+
+                    if (repairedPackage !== packageName) {
+                        repairStructuralErrors.push(
+                            "Repaired test package does not match the production package."
+                        );
+                    }
+
+
+                    // ======================================
+                    // CHECK TEST METHOD PRESERVATION
+                    // ======================================
+
+                    const originalTestMethods =
+                        extractTestMethodNames(generatedTestCode);
+
+                    const repairedTestMethods =
+                        extractTestMethodNames(repairedTestCode);
+
+                    const removedTestMethods =
+                        originalTestMethods.filter(
+                            methodName =>
+                                !repairedTestMethods.includes(methodName)
+                        );
+
+                    if (removedTestMethods.length > 0) {
+                        repairStructuralErrors.push(
+                            `Repair removed existing test methods: ${removedTestMethods.join(", ")}`
+                        );
+                    }
+
+                    const duplicateRepairedMethods =
+                        repairedTestMethods.filter(
+                            (methodName, index) =>
+                                repairedTestMethods.indexOf(methodName) !== index
+                        );
+
+                    if (duplicateRepairedMethods.length > 0) {
+                        repairStructuralErrors.push(
+                            `Duplicate repaired test methods: ${[
+                                ...new Set(duplicateRepairedMethods)
+                            ].join(", ")}`
+                        );
+                    }
+
+                    if (repairedTestMethods.length === 0) {
+                        repairStructuralErrors.push(
+                            "No valid test methods were detected in the repaired code."
+                        );
+                    }
+
+
+                    // ======================================
+                    // RUN MAVEN ON REPAIRED CODE
+                    // ======================================
+
+                    if (repairStructuralErrors.length > 0) {
+                        throw new Error(
+                            "Repaired test code failed structural validation: " +
+                            repairStructuralErrors.join("; ")
+                        );
+                    }
+
+                    console.log(
+                        `[JavTes] Repair passed structural validation with ${repairedTestMethods.length} test methods.`
+                    );
+
+                    const repairedValidation =
+                        await validateGeneratedTests(
+                            projectRoot,
+                            testRelativePath,
+                            repairedTestCode
+                        );
+
+                    finalValidation = repairedValidation;
+
+                    if (repairedValidation.passed) {
+                        generatedTestCode = repairedTestCode;
+
+                        console.log(
+                            "[JavTes] Repaired tests passed Maven validation."
+                        );
+                    } else {
+                        repairError =
+                            "Repaired test code still failed Maven validation.";
+
+                        generatedTestCode = repairedTestCode;
+
+                        console.error(
+                            "[JavTes] Repaired tests failed Maven validation.",
+                            {
+                                exitCode: repairedValidation.exitCode,
+                                output: (repairedValidation.output || "").slice(-12000),
+                                errorOutput: (repairedValidation.errorOutput || "").slice(-12000),
+                                surefireDiagnostics:
+                                    repairedValidation.surefireDiagnostics
+                            }
+                        );
+                    }
+
+                } catch (error) {
+                    repairError = error.message;
+
+                    console.error(
+                        "[JavTes] Repair attempt failed:",
+                        error.message
+                    );
+                }
+            }
+
+
+            // ==========================================
+            // FINAL GENERATION RESULT
+            // ==========================================
+
+            if (!finalValidation.passed) {
+                return res.status(422).json({
+                    success: false,
+                    message: "Generated tests failed validation after one repair attempt.",
+                    repairAttempted,
+                    repairError,
+                    generatedTestCode,
+                    model: ollamaModel,
+                    validation: finalValidation
+                });
+            }
+
+            return res.status(200).json({
+                success: true,
+                message: repairAttempted
+                    ? "Generated tests were repaired and passed Maven validation."
+                    : "Generated tests passed Maven validation.",
+                generatedTestCode,
+                testClassName,
+                testFilePath: testRelativePath,
+                model: ollamaModel,
+                repairAttempted,
+                validation: finalValidation
+            });
 
         } catch (error) {
-            if (error.code !== "ENOENT") {
-                throw error;
-            }
-        }
+            console.error(
+                "[JavTes] Generate tests route error:",
+                error
+            );
 
-        // Protect existing tests from accidental replacement
-        if (existingFile && !overwrite) {
-            return res.status(409).json({
+            return res.status(500).json({
                 success: false,
-                message: "A test file already exists. Enable overwrite to replace it.",
-                testFilePath: testRelativePath
+                message: "An unexpected error occurred during test generation.",
+                error: error.message
             });
         }
+    });
 
-        // Save generated test code
-        await fs.writeFile(
-            testPath,
-            generatedTestCode,
-            {
-                encoding: "utf8",
-                flag: overwrite ? "w" : "wx"
+
+// ==========================================
+// END OF PART 5
+// ==========================================
+
+
+
+// ==========================================
+// SAVE GENERATED TESTS
+// POST /api/projects/:id/save-tests
+// ==========================================
+
+router.post(
+    "/:id/save-tests",
+    async (req, res) => {
+        try {
+            const { id } = req.params;
+
+            const {
+                filePath,
+                generatedTestCode,
+                overwrite = false
+            } = req.body;
+
+            // ----------------------------------
+            // Validate project ID
+            // ----------------------------------
+
+            if (!isValidObjectId(id)) {
+                return res.status(400).json({
+                    success: false,
+                    message: "Invalid project ID."
+                });
             }
-        );
 
-        res.status(existingFile ? 200 : 201).json({
-            success: true,
-            message: existingFile
-                ? "Generated JUnit test replaced successfully."
-                : "Generated JUnit test saved successfully!",
-            sourceFile: relativeSourcePath,
-            testFilePath: testRelativePath,
-            overwritten: existingFile
-        });
+            // ----------------------------------
+            // Validate request data
+            // ----------------------------------
 
-    } catch (error) {
-        console.error(
-            "Save generated tests error:",
-            error.message
-        );
+            if (
+                typeof filePath !== "string" ||
+                !filePath.trim()
+            ) {
+                return res.status(400).json({
+                    success: false,
+                    message: "Java source file path is required."
+                });
+            }
 
-        res.status(500).json({
-            success: false,
-            message: error.message ||
-                "Unable to save generated JUnit tests."
-        });
-    }
-});
+            if (
+                typeof generatedTestCode !== "string" ||
+                !generatedTestCode.trim()
+            ) {
+                return res.status(400).json({
+                    success: false,
+                    message: "Generated test code is required."
+                });
+            }
 
-// ==========================================
-// 9. GET ONE PROJECT
-// ==========================================
+            if (
+                Buffer.byteLength(generatedTestCode, "utf8") >
+                MAX_SOURCE_FILE_SIZE
+            ) {
+                return res.status(413).json({
+                    success: false,
+                    message: "Generated test code exceeds the 200 KB limit."
+                });
+            }
 
+            if (typeof overwrite !== "boolean") {
+                return res.status(400).json({
+                    success: false,
+                    message: "The overwrite value must be a boolean."
+                });
+            }
 
-// ==========================================
-// 11. EXECUTE MAVEN TESTS
-// ==========================================
+            // ----------------------------------
+            // Retrieve project
+            // ----------------------------------
 
-router.post("/:id/run-tests", async (req, res) => {
-    try {
-        const requestedFilePath = req.body?.filePath;
+            const project = await Project.findById(id);
 
-        let normalizedSourcePath = null;
+            if (!project) {
+                return res.status(404).json({
+                    success: false,
+                    message: "Project not found."
+                });
+            }
 
-        if (typeof requestedFilePath !== "undefined") {
-            if (typeof requestedFilePath !== "string") {
+            if (project.sourceType !== "uploaded") {
+                return res.status(400).json({
+                    success: false,
+                    message: "Saving generated tests requires an uploaded Java project."
+                });
+            }
+
+            const { projectRoot } = await resolveImportedProject(
+                project
+            );
+
+            // ----------------------------------
+            // Validate source path
+            // ----------------------------------
+
+            let normalizedSourcePath;
+
+            try {
+                normalizedSourcePath = normalizeEntryName(
+                    filePath
+                );
+            } catch (error) {
                 return res.status(400).json({
                     success: false,
                     message: "Invalid Java source file path."
                 });
             }
 
-            normalizedSourcePath = normalizeEntryName(
-                requestedFilePath
-            );
-
             if (
-                !/^src\/main\/java\/.+\.java$/.test(normalizedSourcePath)
+                !normalizedSourcePath.startsWith("src/main/java/") ||
+                !normalizedSourcePath.toLowerCase().endsWith(".java")
             ) {
                 return res.status(400).json({
                     success: false,
-                    message: "Only Java source files from src/main/java are supported."
+                    message: "Select a Java source file inside src/main/java."
                 });
             }
-        }
-        // Validate project ID
-        if (!mongoose.isValidObjectId(req.params.id)) {
-            return res.status(400).json({
-                success: false,
-                message: "Invalid project ID."
-            });
-        }
 
-        // Find project
-        const project = await Project.findById(req.params.id);
-
-        if (!project) {
-            return res.status(404).json({
-                success: false,
-                message: "Project not found."
-            });
-        }
-
-        // Only execute imported projects
-        if (project.sourceType !== "uploaded") {
-            return res.status(400).json({
-                success: false,
-                message: "Only imported Maven projects can be executed."
-            });
-        }
-
-        const projectRoot = resolveImportedProject(project);
-
-        if (normalizedSourcePath) {
-            const selectedSourcePath = getSafeDestination(
+            const {
+                fullPath: sourceFullPath
+            } = await verifyRegularFile(
                 projectRoot,
                 normalizedSourcePath
             );
 
-            const sourceInfo = await fs.lstat(selectedSourcePath);
+            const sourceCode = await fs.readFile(
+                sourceFullPath,
+                "utf8"
+            );
 
             if (
-                !sourceInfo.isFile() ||
-                sourceInfo.isSymbolicLink()
+                Buffer.byteLength(sourceCode, "utf8") >
+                MAX_SOURCE_FILE_SIZE
+            ) {
+                return res.status(413).json({
+                    success: false,
+                    message: "Source file exceeds the 200 KB limit."
+                });
+            }
+
+            // ----------------------------------
+            // Identify production class
+            // ----------------------------------
+
+            const packageMatch = sourceCode.match(
+                /^\s*package\s+([\w.]+)\s*;/m
+            );
+
+            const packageName = packageMatch
+                ? packageMatch[1]
+                : "";
+
+            const classMatch = sourceCode.match(
+                /\b(?:public\s+)?(?:abstract\s+)?(?:final\s+)?class\s+([A-Za-z_$][\w$]*)\b/
+            );
+
+            if (!classMatch) {
+                return res.status(400).json({
+                    success: false,
+                    message: "Could not identify the production class."
+                });
+            }
+
+            const className = classMatch[1];
+            const expectedTestClass = `${className}Test`;
+
+            // ----------------------------------
+            // Validate generated test class
+            // ----------------------------------
+
+            const expectedClassPattern = new RegExp(
+                `\\bclass\\s+${expectedTestClass}\\b`
+            );
+
+            if (!expectedClassPattern.test(generatedTestCode)) {
+                return res.status(400).json({
+                    success: false,
+                    message: `Generated code must declare class ${expectedTestClass}.`
+                });
+            }
+
+            if (
+                !/@(?:org\.junit\.jupiter\.api\.)?Test\b/.test(
+                    generatedTestCode
+                )
             ) {
                 return res.status(400).json({
                     success: false,
-                    message: "The selected Java source file is invalid."
+                    message: "Generated code does not contain a JUnit 5 test annotation."
                 });
             }
-        }
 
-        // Verify pom.xml exists and is a regular file
-        const pomPath = getSafeDestination(
-            projectRoot,
-            "pom.xml"
-        );
+            if (
+                !/import\s+org\.junit\.jupiter\.api\.Test\s*;/.test(
+                    generatedTestCode
+                )
+            ) {
+                return res.status(400).json({
+                    success: false,
+                    message: "Generated code must explicitly import JUnit 5 Test."
+                });
+            }
 
-        const pomInfo = await fs.lstat(pomPath)
-            .catch(error => {
+            const generatedPackageMatch =
+                generatedTestCode.match(
+                    /^\s*package\s+([\w.]+)\s*;/m
+                );
+
+            const generatedPackage = generatedPackageMatch
+                ? generatedPackageMatch[1]
+                : "";
+
+            if (generatedPackage !== packageName) {
+                return res.status(400).json({
+                    success: false,
+                    message: "Generated test package does not match the production package."
+                });
+            }
+
+            // ----------------------------------
+            // Build test destination
+            // ----------------------------------
+
+            const packagePath = packageName
+                ? packageName.replace(/\./g, "/")
+                : "";
+
+            const testRelativePath = path.posix.join(
+                "src/test/java",
+                packagePath,
+                `${expectedTestClass}.java`
+            );
+
+            const testFullPath = getSafeDestination(
+                projectRoot,
+                testRelativePath
+            );
+
+            // ----------------------------------
+            // Check existing test file
+            // ----------------------------------
+
+            const existingStats = await fs.lstat(
+                testFullPath
+            ).catch(error => {
                 if (error.code === "ENOENT") {
                     return null;
                 }
@@ -2856,692 +2907,1210 @@ router.post("/:id/run-tests", async (req, res) => {
                 throw error;
             });
 
-        if (
-            !pomInfo ||
-            !pomInfo.isFile() ||
-            pomInfo.isSymbolicLink()
-        ) {
-            return res.status(400).json({
-                success: false,
-                message: "A valid pom.xml file was not found."
-            });
-        }
+            if (existingStats) {
+                if (
+                    existingStats.isSymbolicLink() ||
+                    !existingStats.isFile()
+                ) {
+                    return res.status(400).json({
+                        success: false,
+                        message: "The test destination is not a regular file."
+                    });
+                }
 
-        // Execute Maven
-        const result = await runMavenTests(projectRoot);
+                if (!overwrite) {
+                    return res.status(409).json({
+                        success: false,
+                        message: "A test file already exists. Set overwrite to true to replace it.",
+                        testFilePath: testRelativePath,
+                        overwriteRequired: true
+                    });
+                }
+            }
 
-        const passed = result.exitCode === 0;
+            // ----------------------------------
+            // Create test directory
+            // ----------------------------------
 
-        let coverage = null;
-        let coverageWarning = null;
-
-        try {
-            const jacocoXmlPath = getSafeDestination(
-                projectRoot,
-                "target/site/jacoco/jacoco.xml"
+            await fs.mkdir(
+                path.dirname(testFullPath),
+                { recursive: true }
             );
 
-            const jacocoXml = await fs.readFile(
-                jacocoXmlPath,
+            // ----------------------------------
+            // Save generated test code
+            // ----------------------------------
+
+            await fs.writeFile(
+                testFullPath,
+                generatedTestCode,
+                {
+                    encoding: "utf8",
+                    flag: overwrite ? "w" : "wx"
+                }
+            );
+
+            console.log(
+                `[JavTes] Saved generated tests: ${testRelativePath}`
+            );
+
+            return res.status(200).json({
+                success: true,
+                message: "Generated tests saved successfully.",
+                testFilePath: testRelativePath,
+                testClassName: expectedTestClass,
+                overwritten: Boolean(existingStats)
+            });
+
+        } catch (error) {
+            console.error(
+                "[JavTes] Save generated tests error:",
+                error
+            );
+
+            if (error.code === "EEXIST") {
+                return res.status(409).json({
+                    success: false,
+                    message: "The test file already exists."
+                });
+            }
+
+            return res.status(500).json({
+                success: false,
+                message: "Failed to save generated tests.",
+                error: error.message
+            });
+        }
+    }
+);
+
+
+// ==========================================
+// RUN MAVEN TESTS
+// POST /api/projects/:id/run-tests
+// ==========================================
+
+router.post(
+    "/:id/run-tests",
+    async (req, res) => {
+        try {
+            const { id } = req.params;
+
+            const { filePath } = req.body || {};
+
+            // ----------------------------------
+            // Validate project ID
+            // ----------------------------------
+
+            if (!isValidObjectId(id)) {
+                return res.status(400).json({
+                    success: false,
+                    message: "Invalid project ID."
+                });
+            }
+
+            // ----------------------------------
+            // Retrieve project
+            // ----------------------------------
+
+            const project = await Project.findById(id);
+
+            if (!project) {
+                return res.status(404).json({
+                    success: false,
+                    message: "Project not found."
+                });
+            }
+
+            if (project.sourceType !== "uploaded") {
+                return res.status(400).json({
+                    success: false,
+                    message: "Running Maven tests requires an uploaded Java project."
+                });
+            }
+
+            const { projectRoot } = await resolveImportedProject(
+                project
+            );
+
+            // ----------------------------------
+            // Validate optional source path
+            // ----------------------------------
+
+            let normalizedSourcePath = null;
+
+            if (filePath !== undefined && filePath !== null) {
+                if (
+                    typeof filePath !== "string" ||
+                    !filePath.trim()
+                ) {
+                    return res.status(400).json({
+                        success: false,
+                        message: "Invalid source file path."
+                    });
+                }
+
+                try {
+                    normalizedSourcePath = normalizeEntryName(
+                        filePath
+                    );
+                } catch (error) {
+                    return res.status(400).json({
+                        success: false,
+                        message: "Invalid source file path."
+                    });
+                }
+
+                if (
+                    !normalizedSourcePath.startsWith("src/main/java/") ||
+                    !normalizedSourcePath.toLowerCase().endsWith(".java")
+                ) {
+                    return res.status(400).json({
+                        success: false,
+                        message: "Coverage selection must be a Java file inside src/main/java."
+                    });
+                }
+
+                await verifyRegularFile(
+                    projectRoot,
+                    normalizedSourcePath
+                );
+            }
+
+            // ----------------------------------
+            // Execute Maven test suite
+            // ----------------------------------
+
+            console.log(
+                `[JavTes] Running Maven tests for project ${id}`
+            );
+
+            const testResult = await runMavenTests(
+                projectRoot
+            );
+
+            // ----------------------------------
+            // Retrieve JaCoCo report
+            // ----------------------------------
+
+            let coverage = null;
+            let coverageWarning = null;
+
+            const jacocoReportPath = path.join(
+                projectRoot,
+                "target",
+                "site",
+                "jacoco",
+                "jacoco.xml"
+            );
+
+            try {
+                const jacocoStats = await fs.stat(
+                    jacocoReportPath
+                );
+
+                if (!jacocoStats.isFile()) {
+                    throw new Error("JaCoCo report is not a regular file.");
+                }
+
+                const jacocoXml = await fs.readFile(
+                    jacocoReportPath,
+                    "utf8"
+                );
+
+                coverage = extractJacocoCoverage(
+                    jacocoXml,
+                    normalizedSourcePath
+                );
+
+                if (!coverage) {
+                    coverageWarning =
+                        "JaCoCo report could not be processed.";
+                } else if (
+                    normalizedSourcePath &&
+                    !coverage.selectedClass
+                ) {
+                    coverageWarning =
+                        "No coverage data was found for the selected source class.";
+                }
+
+            } catch (error) {
+                coverageWarning =
+                    "JaCoCo coverage report is unavailable. Ensure the project has JaCoCo configured and tests have executed successfully.";
+
+                console.warn(
+                    "[JavTes] JaCoCo report unavailable:",
+                    error.message
+                );
+            }
+
+            // ----------------------------------
+            // Return test execution result
+            // ----------------------------------
+
+            return res.status(200).json({
+                success: true,
+                message: testResult.passed
+                    ? "Maven tests completed successfully."
+                    : "Maven tests completed with failures.",
+                passed: testResult.passed,
+                exitCode: testResult.exitCode,
+                output: testResult.stdout,
+                errorOutput: testResult.stderr,
+                timedOut: testResult.timedOut,
+                outputExceeded: testResult.outputExceeded,
+                coverage,
+                coverageWarning
+            });
+
+        } catch (error) {
+            console.error(
+                "[JavTes] Run Maven tests error:",
+                error
+            );
+
+            return res.status(500).json({
+                success: false,
+                message: "Failed to execute Maven tests.",
+                error: error.message
+            });
+        }
+    }
+);
+
+
+// ==========================================
+// END OF PART 6
+// ==========================================
+
+
+// ==========================================
+// REFINE EXISTING TESTS
+// POST /api/projects/:id/refine-tests
+// ==========================================
+
+router.post(
+    "/:id/refine-tests",
+    async (req, res) => {
+        try {
+            const { id } = req.params;
+            const { filePath } = req.body || {};
+
+            // ----------------------------------
+            // Validate project ID
+            // ----------------------------------
+
+            if (!isValidObjectId(id)) {
+                return res.status(400).json({
+                    success: false,
+                    message: "Invalid project ID."
+                });
+            }
+
+            if (
+                typeof filePath !== "string" ||
+                !filePath.trim()
+            ) {
+                return res.status(400).json({
+                    success: false,
+                    message: "Java source file path is required."
+                });
+            }
+
+            // ----------------------------------
+            // Retrieve project
+            // ----------------------------------
+
+            const project = await Project.findById(id);
+
+            if (!project) {
+                return res.status(404).json({
+                    success: false,
+                    message: "Project not found."
+                });
+            }
+
+            if (project.sourceType !== "uploaded") {
+                return res.status(400).json({
+                    success: false,
+                    message: "Test refinement requires an uploaded Java project."
+                });
+            }
+
+            const { projectRoot } = await resolveImportedProject(
+                project
+            );
+
+            // ----------------------------------
+            // Validate source path
+            // ----------------------------------
+
+            let normalizedSourcePath;
+
+            try {
+                normalizedSourcePath = normalizeEntryName(
+                    filePath
+                );
+            } catch (error) {
+                return res.status(400).json({
+                    success: false,
+                    message: "Invalid Java source file path."
+                });
+            }
+
+            if (
+                !normalizedSourcePath.startsWith("src/main/java/") ||
+                !normalizedSourcePath.toLowerCase().endsWith(".java")
+            ) {
+                return res.status(400).json({
+                    success: false,
+                    message: "Select a Java source file inside src/main/java."
+                });
+            }
+
+            const {
+                fullPath: sourceFullPath,
+                stats: sourceStats
+            } = await verifyRegularFile(
+                projectRoot,
+                normalizedSourcePath
+            );
+
+            if (sourceStats.size > 50 * 1024) {
+                return res.status(413).json({
+                    success: false,
+                    message: "Source file exceeds the 50 KB refinement limit."
+                });
+            }
+
+            const sourceCode = await fs.readFile(
+                sourceFullPath,
                 "utf8"
             );
 
-            coverage = extractJacocoCoverage(
+            // ----------------------------------
+            // Identify production class
+            // ----------------------------------
+
+            const packageMatch = sourceCode.match(
+                /^\s*package\s+([\w.]+)\s*;/m
+            );
+
+            const packageName = packageMatch
+                ? packageMatch[1]
+                : "";
+
+            const classMatch = sourceCode.match(
+                /\b(?:public\s+)?(?:abstract\s+)?(?:final\s+)?class\s+([A-Za-z_$][\w$]*)\b/
+            );
+
+            if (!classMatch) {
+                return res.status(400).json({
+                    success: false,
+                    message: "Could not identify the production Java class."
+                });
+            }
+
+            const className = classMatch[1];
+            const testClassName = `${className}Test`;
+
+            // ----------------------------------
+            // Locate existing test file
+            // ----------------------------------
+
+            const packagePath = packageName
+                ? packageName.replace(/\./g, "/")
+                : "";
+
+            const testRelativePath = path.posix.join(
+                "src/test/java",
+                packagePath,
+                `${testClassName}.java`
+            );
+
+            const {
+                fullPath: testFullPath,
+                stats: testStats
+            } = await verifyRegularFile(
+                projectRoot,
+                testRelativePath
+            );
+
+            if (testStats.size > 50 * 1024) {
+                return res.status(413).json({
+                    success: false,
+                    message: "Existing test file exceeds the 50 KB refinement limit."
+                });
+            }
+
+            const existingTestCode = await fs.readFile(
+                testFullPath,
+                "utf8"
+            );
+
+            if (!existingTestCode.trim()) {
+                return res.status(400).json({
+                    success: false,
+                    message: "The existing test file is empty."
+                });
+            }
+
+            // ----------------------------------
+            // Ollama configuration
+            // ----------------------------------
+
+            const ollamaBaseUrl = (
+                process.env.OLLAMA_BASE_URL ||
+                "http://127.0.0.1:11434"
+            ).replace(/\/+$/, "");
+
+            const ollamaModel =
+                process.env.OLLAMA_MODEL ||
+                "qwen2.5-coder:1.5b";
+
+            // ----------------------------------
+            // Run existing Maven tests
+            // ----------------------------------
+
+            console.log(
+                `[JavTes] Running existing tests before refinement: ${testClassName}`
+            );
+
+            const testResult = await runMavenTests(
+                projectRoot,
+                testClassName
+            );
+
+            if (!testResult.passed) {
+                return res.status(422).json({
+                    success: false,
+                    message: "Existing tests must pass before refinement can continue.",
+                    validation: {
+                        passed: false,
+                        exitCode: testResult.exitCode,
+                        output: testResult.stdout,
+                        errorOutput: testResult.stderr,
+                        timedOut: testResult.timedOut
+                    }
+                });
+            }
+
+            // ----------------------------------
+            // Read JaCoCo coverage report
+            // ----------------------------------
+
+            const jacocoReportPath = path.join(
+                projectRoot,
+                "target",
+                "site",
+                "jacoco",
+                "jacoco.xml"
+            );
+
+            let jacocoXml;
+
+            try {
+                jacocoXml = await fs.readFile(
+                    jacocoReportPath,
+                    "utf8"
+                );
+            } catch (error) {
+                return res.status(422).json({
+                    success: false,
+                    message: "JaCoCo report is unavailable. Configure JaCoCo and run the tests before refining them.",
+                    error: error.message
+                });
+            }
+
+            const coverage = extractJacocoCoverage(
                 jacocoXml,
                 normalizedSourcePath
             );
 
-            if (normalizedSourcePath && !coverage.targetClass) {
-                coverageWarning =
-                    "Coverage report was generated, but the selected class was not found.";
+            if (!coverage || !coverage.selectedClass) {
+                return res.status(422).json({
+                    success: false,
+                    message: "Coverage data for the selected production class could not be found."
+                });
             }
+
+            const classCoverage =
+                coverage.selectedClass.counters;
+
+            // ----------------------------------
+            // Extract uncovered methods
+            // ----------------------------------
+
+            const classPattern =
+                /<class\s+([^>]+)>([\s\S]*?)<\/class>/g;
+
+            let selectedClassXml = null;
+            let classMatchInReport;
+
+            while (
+                (classMatchInReport =
+                    classPattern.exec(jacocoXml)) !== null
+            ) {
+                const attributes = parseXmlAttributes(
+                    classMatchInReport[1]
+                );
+
+                const reportClassName = (
+                    attributes.name || ""
+                ).split("/").pop();
+
+                if (reportClassName === className) {
+                    selectedClassXml = classMatchInReport[2];
+                    break;
+                }
+            }
+
+            const uncoveredMethods = [];
+            const uncoveredLines = [];
+
+            if (selectedClassXml) {
+                const methodPattern =
+                    /<method\s+([^>]+)>([\s\S]*?)<\/method>/g;
+
+                let methodMatch;
+
+                while (
+                    (methodMatch =
+                        methodPattern.exec(selectedClassXml)) !== null
+                ) {
+                    const methodAttributes = parseXmlAttributes(
+                        methodMatch[1]
+                    );
+
+                    const methodName =
+                        methodAttributes.name || "";
+
+                    const methodDescriptor =
+                        methodAttributes.desc || "";
+
+                    const methodCounters = {};
+
+                    const methodCounterPattern =
+                        /<counter\s+([^>]+?)\/>/g;
+
+                    let methodCounterMatch;
+
+                    while (
+                        (methodCounterMatch =
+                            methodCounterPattern.exec(methodMatch[2])) !== null
+                    ) {
+                        const attributes = parseXmlAttributes(
+                            methodCounterMatch[1]
+                        );
+
+                        const counterType = (
+                            attributes.type || ""
+                        ).toLowerCase();
+
+                        methodCounters[counterType] =
+                            createCoverageMetric(
+                                attributes.covered,
+                                attributes.missed
+                            );
+                    }
+
+                    const lineMetric =
+                        methodCounters.line || null;
+
+                    const instructionMetric =
+                        methodCounters.instruction || null;
+
+                    const hasUncoveredLines =
+                        lineMetric && lineMetric.missed > 0;
+
+                    const hasUncoveredInstructions =
+                        instructionMetric &&
+                        instructionMetric.missed > 0;
+
+                    if (
+                        hasUncoveredLines ||
+                        hasUncoveredInstructions
+                    ) {
+                        uncoveredMethods.push({
+                            name: methodName,
+                            descriptor: methodDescriptor,
+                            lines: lineMetric,
+                            instructions: instructionMetric
+                        });
+                    }
+                }
+
+                // ----------------------------------
+                // Extract uncovered source lines
+                // ----------------------------------
+
+                const sourceFileName = path.basename(
+                    normalizedSourcePath
+                );
+
+                const sourceFilePattern = new RegExp(
+                    `<sourcefile\\\\s+name="${sourceFileName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}"[^>]*>([\\\\s\\\\S]*?)<\\\\/sourcefile>`
+                );
+
+                const sourceFileMatch =
+                    selectedClassXml.match(sourceFilePattern);
+
+                if (sourceFileMatch) {
+                    const linePattern =
+                        /<line\s+([^>]+?)\/>/g;
+
+                    let lineMatch;
+
+                    while (
+                        (lineMatch =
+                            linePattern.exec(sourceFileMatch[1])) !== null
+                    ) {
+                        const attributes = parseXmlAttributes(
+                            lineMatch[1]
+                        );
+
+                        const missedInstructions = Number(
+                            attributes.mi || 0
+                        );
+
+                        const missedBranches = Number(
+                            attributes.mb || 0
+                        );
+
+                        if (
+                            missedInstructions > 0 ||
+                            missedBranches > 0
+                        ) {
+                            uncoveredLines.push({
+                                line: Number(attributes.nr),
+                                missedInstructions,
+                                missedBranches
+                            });
+                        }
+                    }
+                }
+            }
+
+            // ----------------------------------
+            // Check whether refinement is needed
+            // ----------------------------------
+
+            const hasUncoveredMethods =
+                uncoveredMethods.length > 0;
+
+            const hasUncoveredLines =
+                uncoveredLines.length > 0;
+
+            if (
+                !hasUncoveredMethods &&
+                !hasUncoveredLines
+            ) {
+                return res.status(200).json({
+                    success: true,
+                    message: "No uncovered methods or lines were identified. No refinement is necessary.",
+                    refinementNeeded: false,
+                    coverage,
+                    uncoveredMethods,
+                    uncoveredLines,
+                    existingTestCode
+                });
+            }
+
+            // ----------------------------------
+            // Prepare refinement context
+            // ----------------------------------
+
+            const refinementContext = `
+PRODUCTION CLASS:
+${className}
+
+PRODUCTION PACKAGE:
+${packageName || "(default package)"}
+
+SOURCE FILE:
+${normalizedSourcePath}
+
+CURRENT COVERAGE:
+${JSON.stringify(classCoverage, null, 2)}
+
+UNCOVERED METHODS:
+${JSON.stringify(uncoveredMethods, null, 2)}
+
+UNCOVERED SOURCE LINES:
+${JSON.stringify(uncoveredLines, null, 2)}
+
+PRODUCTION SOURCE CODE:
+${sourceCode}
+
+EXISTING TEST CODE:
+${existingTestCode}
+`;
+
+            // ==================================
+            // STAGE 1: GENERATE REFINEMENT PLAN
+            // ==================================
+
+            const planningPrompt = `
+You are a Java software testing engineer.
+
+Analyze the supplied production source code, existing JUnit 5 tests, and JaCoCo coverage information.
+
+Your task is to create a concise, technically accurate test refinement plan.
+
+${refinementContext}
+
+REQUIREMENTS:
+
+1. Focus on uncovered production methods and source lines.
+2. Identify meaningful input conditions and execution paths.
+3. Consider boundary values and conditional branches.
+4. Do not invent methods or parameters.
+5. Do not propose tests for code that cannot be reached through the public API unless it is legitimately testable.
+6. Preserve existing passing test methods.
+7. Avoid redundant test cases.
+8. Do not claim that a test will cover a line without a clear reason.
+9. Do not invent coverage percentages.
+10. Provide a practical plan suitable for JUnit 5.
+
+OUTPUT FORMAT:
+
+REFINEMENT PLAN:
+
+1. ...
+2. ...
+3. ...
+
+EXPECTED COVERAGE IMPROVEMENTS:
+
+- ...
+`;
+
+            const planningResponse = await axios.post(
+                `${ollamaBaseUrl}/api/generate`,
+                {
+                    model: ollamaModel,
+                    prompt: planningPrompt,
+                    stream: false,
+                    options: {
+                        temperature: 0,
+                        num_predict: 1600,
+                        repeat_penalty: 1.15,
+                        top_k: 30,
+                        top_p: 0.8
+                    }
+                },
+                {
+                    timeout: 180000
+                }
+            );
+
+            const refinementPlan = (
+                planningResponse.data?.response || ""
+            ).trim();
+
+            if (
+                !refinementPlan ||
+                planningResponse.data?.done_reason === "length"
+            ) {
+                return res.status(422).json({
+                    success: false,
+                    message: "The AI model returned an incomplete refinement plan."
+                });
+            }
+
+            // ==================================
+            // STAGE 2: REVIEW REFINEMENT PLAN
+            // ==================================
+
+            const reviewPrompt = `
+You are reviewing a proposed Java JUnit 5 test refinement plan.
+
+Review the plan against the actual production source, existing tests, and JaCoCo information.
+
+${refinementContext}
+
+PROPOSED REFINEMENT PLAN:
+${refinementPlan}
+
+REVIEW REQUIREMENTS:
+
+1. Check that proposed method calls exist.
+2. Check that proposed parameters match actual method signatures.
+3. Check that expected results are consistent with the production implementation.
+4. Check that the plan targets uncovered methods or lines.
+5. Check that existing passing tests are preserved.
+6. Reject invented methods, parameters, or fields.
+7. Reject redundant or meaningless tests.
+8. Reject unsupported claims about coverage.
+
+If the plan is technically reasonable, return exactly:
+
+STATUS: PASS
+
+REASON: [Brief explanation]
+
+If the plan has important technical problems, return exactly:
+
+STATUS: FAIL
+
+REASON: [Brief explanation]
+
+Do not generate Java code.
+`;
+
+            const reviewResponse = await axios.post(
+                `${ollamaBaseUrl}/api/generate`,
+                {
+                    model: ollamaModel,
+                    prompt: reviewPrompt,
+                    stream: false,
+                    options: {
+                        temperature: 0,
+                        num_predict: 800,
+                        repeat_penalty: 1.15,
+                        top_k: 30,
+                        top_p: 0.8
+                    }
+                },
+                {
+                    timeout: 180000
+                }
+            );
+
+            const planReview = (
+                reviewResponse.data?.response || ""
+            ).trim();
+
+            if (
+                !/^STATUS:\s*PASS\b/im.test(planReview) ||
+                /^STATUS:\s*FAIL\b/im.test(planReview)
+            ) {
+                return res.status(422).json({
+                    success: false,
+                    message: "The refinement plan did not pass the AI review.",
+                    refinementPlan,
+                    planReview
+                });
+            }
+
+            // ==================================
+            // STAGE 3: GENERATE REFINED TESTS
+            // ==================================
+
+            const refinementGenerationPrompt = `
+You are an experienced Java JUnit 5 test engineer.
+
+Generate an improved complete test class using the approved refinement plan.
+
+${refinementContext}
+
+APPROVED REFINEMENT PLAN:
+${refinementPlan}
+
+PLAN REVIEW:
+${planReview}
+
+STRICT REQUIREMENTS:
+
+1. Return a complete Java class named ${testClassName}.
+2. Preserve the original package declaration exactly.
+3. Use JUnit 5.
+4. Include:
+   import org.junit.jupiter.api.Test;
+   import static org.junit.jupiter.api.Assertions.*;
+
+5. Preserve every existing test method name.
+6. Preserve the purpose and meaningful assertions of existing tests.
+7. Add useful tests for uncovered methods, branches and lines.
+8. Do not remove existing passing tests.
+9. Do not invent production methods, fields or constructors.
+10. Use actual method signatures from the production source.
+
+11. STATIC AND NON-STATIC METHOD INVOCATION:
+    - Inspect each actual production method declaration.
+    - If the method is static, call it using the class name.
+    - If the method is non-static, create an instance using an
+      existing accessible constructor and call it through that instance.
+    - Never call a non-static method using the class name.
+    - Apply this rule to all assertions and assertThrows lambdas.
+
+12. Calculate expected values independently.
+13. Do not call the production method to calculate its own expected result.
+14. Use meaningful JUnit assertions.
+15. Use a suitable delta for double comparisons.
+16. Avoid duplicate test method names.
+17. Do not use Java's built-in assert keyword.
+18. Do not modify production code.
+19. Do not include explanations or Markdown fences.
+20. Return only complete Java source code.
+
+FINAL CHECK:
+- All original test method names are preserved.
+- Existing passing test scenarios are retained.
+- All method calls match their actual static/non-static declarations.
+- All constructors exist and are accessible.
+- Expected values are independently calculated.
+- The Java class is complete and syntactically valid.
+EXPECTED CLASS:
+${testClassName}
+`;
+
+            const refinementResponse = await axios.post(
+                `${ollamaBaseUrl}/api/generate`,
+                {
+                    model: ollamaModel,
+                    prompt: refinementGenerationPrompt,
+                    stream: false,
+                    options: {
+                        temperature: 0.1,
+                        num_predict: 2000,
+                        repeat_penalty: 1.15,
+                        top_k: 30,
+                        top_p: 0.8
+                    }
+                },
+                {
+                    timeout: 180000
+                }
+            );
+
+            let refinedTestCode = (
+                refinementResponse.data?.response || ""
+            ).trim();
+
+            refinedTestCode = refinedTestCode
+                .replace(/^```(?:java)?\s*/i, "")
+                .replace(/\s*```$/, "")
+                .trim();
+
+            // ----------------------------------
+            // Validate refinement output
+            // ----------------------------------
+
+            const refinementErrors = [];
+
+            if (!refinedTestCode) {
+                refinementErrors.push(
+                    "The AI model returned empty refined test code."
+                );
+            }
+
+            if (
+                refinedTestCode &&
+                (
+                    !refinedTestCode.endsWith("}") ||
+                    refinementResponse.data?.done_reason === "length"
+                )
+            ) {
+                refinementErrors.push(
+                    "The refined test code appears incomplete."
+                );
+            }
+
+            const refinedClassPattern = new RegExp(
+                `\\bclass\\s+${testClassName}\\b`
+            );
+
+            if (
+                refinedTestCode &&
+                !refinedClassPattern.test(refinedTestCode)
+            ) {
+                refinementErrors.push(
+                    `Expected test class declaration: ${testClassName}`
+                );
+            }
+
+            if (
+                refinedTestCode &&
+                !/import\s+org\.junit\.jupiter\.api\.Test\s*;/.test(
+                    refinedTestCode
+                )
+            ) {
+                refinementErrors.push(
+                    "Missing explicit JUnit 5 Test import."
+                );
+            }
+
+            if (
+                refinedTestCode &&
+                !/@(?:org\.junit\.jupiter\.api\.)?Test\b/.test(
+                    refinedTestCode
+                )
+            ) {
+                refinementErrors.push(
+                    "No JUnit 5 test annotation was found."
+                );
+            }
+
+            if (
+                refinedTestCode &&
+                !assertionPattern.test(refinedTestCode)
+            ) {
+                refinementErrors.push(
+                    "No recognized JUnit assertion was found."
+                );
+            }
+
+            const refinedPackageMatch =
+                refinedTestCode.match(
+                    /^\s*package\s+([\w.]+)\s*;/m
+                );
+
+            const refinedPackage = refinedPackageMatch
+                ? refinedPackageMatch[1]
+                : "";
+
+            if (
+                refinedTestCode &&
+                refinedPackage !== packageName
+            ) {
+                refinementErrors.push(
+                    "Refined test package does not match the production package."
+                );
+            }
+
+            if (
+                refinedTestCode &&
+                /\bassert\s*\(/.test(refinedTestCode)
+            ) {
+                refinementErrors.push(
+                    "Java assert statements are not allowed."
+                );
+            }
+
+            // ----------------------------------
+            // Verify existing test methods remain
+            // ----------------------------------
+
+            const originalTestMethodPattern =
+                /@(?:org\.junit\.jupiter\.api\.)?Test\b[\s\S]{0,200}?\b(?:public|protected|private)?\s*(?:static\s+)?void\s+([A-Za-z_$][\w$]*)\s*\(/g;
+
+            const originalTestMethodNames = [
+                ...new Set(
+                    [...existingTestCode.matchAll(
+                        originalTestMethodPattern
+                    )].map(match => match[1])
+                )
+            ];
+
+            const refinedTestMethodPattern =
+                /@(?:org\.junit\.jupiter\.api\.)?Test\b[\s\S]{0,200}?\b(?:public|protected|private)?\s*(?:static\s+)?void\s+([A-Za-z_$][\w$]*)\s*\(/g;
+
+            const refinedTestMethodNames = [
+                ...new Set(
+                    [...refinedTestCode.matchAll(
+                        refinedTestMethodPattern
+                    )].map(match => match[1])
+                )
+            ];
+
+            const removedMethods =
+                originalTestMethodNames.filter(
+                    methodName =>
+                        !refinedTestMethodNames.includes(methodName)
+                );
+
+            if (removedMethods.length > 0) {
+                refinementErrors.push(
+                    `Refinement removed existing test methods: ${removedMethods.join(", ")}`
+                );
+            }
+
+            const duplicateRefinedMethods =
+                [...refinedTestCode.matchAll(
+                    refinedTestMethodPattern
+                )].map(match => match[1]).filter(
+                    (methodName, index, allMethods) =>
+                        allMethods.indexOf(methodName) !== index
+                );
+
+            if (duplicateRefinedMethods.length > 0) {
+                refinementErrors.push(
+                    `Duplicate refined test methods: ${[
+                        ...new Set(duplicateRefinedMethods)
+                    ].join(", ")}`
+                );
+            }
+
+            if (refinedTestMethodNames.length === 0) {
+                refinementErrors.push(
+                    "No valid test methods were detected."
+                );
+            }
+
+            if (refinementErrors.length > 0) {
+                return res.status(422).json({
+                    success: false,
+                    message: "Refined tests failed structural validation.",
+                    refinementErrors,
+                    refinementPlan,
+                    planReview,
+                    refinedTestCode
+                });
+            }
+
+            // ----------------------------------
+            // Return refinement preview
+            // ----------------------------------
+
+            return res.status(200).json({
+                success: true,
+                message: "Refined test code generated successfully. Review it before saving.",
+                refinementNeeded: true,
+                testClassName,
+                testFilePath: testRelativePath,
+                refinedTestCode,
+                originalTestCode: existingTestCode,
+                refinementPlan,
+                planReview,
+                coverage,
+                uncoveredMethods,
+                uncoveredLines,
+                validation: {
+                    passed: true,
+                    message: "Existing tests passed before refinement. The refined preview has passed structural validation but has not yet been Maven-tested."
+                },
+                saved: false
+            });
 
         } catch (error) {
             console.error(
-                "JaCoCo report reading error:",
-                error.message
+                "[JavTes] Refine tests error:",
+                error
             );
 
-            coverageWarning =
-                "Maven finished, but the JaCoCo XML report could not be read. Check the project's JaCoCo configuration.";
+            return res.status(500).json({
+                success: false,
+                message: "Failed to refine existing tests.",
+                error: error.message
+            });
         }
-
-        res.json({
-            success: true,
-            message: passed
-                ? "Maven tests executed successfully."
-                : "Maven execution finished with errors or test failures.",
-            build: {
-                passed,
-                exitCode: result.exitCode,
-                signal: result.signal
-            },
-            output: result.stdout,
-            errorOutput: result.stderr,
-            coverage,
-            coverageWarning
-        });
-
-    } catch (error) {
-        console.error(
-            "Maven execution error:",
-            error.message
-        );
-
-        const status =
-            error.code === "MAVEN_TIMEOUT" ? 504 :
-                error.code === "MAVEN_OUTPUT_LIMIT" ? 413 :
-                    500;
-
-        res.status(status).json({
-            success: false,
-            message:
-                error.code === "ENOENT"
-                    ? "Maven could not be started. Check that Maven is installed and available in the backend PATH."
-                    : error.message || "Unable to execute Maven tests."
-        });
     }
-});
-
-
-
-
+);
 
 
 // ==========================================
-// 12. COVERAGE-GUIDED TEST REFINEMENT
+// END OF PART 7
 // ==========================================
 
-router.post("/:id/refine-tests", async (req, res) => {
-    try {
-        const { filePath } = req.body || {};
 
-        // Validate project ID
-        if (!mongoose.isValidObjectId(req.params.id)) {
-            return res.status(400).json({
-                success: false,
-                message: "Invalid project ID."
-            });
-        }
-
-        // Validate source file path
-        if (typeof filePath !== "string") {
-            return res.status(400).json({
-                success: false,
-                message: "Java source file path is required."
-            });
-        }
-
-        const relativeSourcePath = normalizeEntryName(filePath);
-
-        if (!/^src\/main\/java\/.+\.java$/.test(relativeSourcePath)) {
-            return res.status(400).json({
-                success: false,
-                message: "Only Java files from src/main/java are supported."
-            });
-        }
-
-        // Find project
-        const project = await Project.findById(req.params.id);
-
-        if (!project) {
-            return res.status(404).json({
-                success: false,
-                message: "Project not found."
-            });
-        }
-
-        if (project.sourceType !== "uploaded") {
-            return res.status(400).json({
-                success: false,
-                message: "Only imported Maven projects can be refined."
-            });
-        }
-
-        const projectRoot = resolveImportedProject(project);
-
-        // Resolve source file
-        const sourcePath = getSafeDestination(
-            projectRoot,
-            relativeSourcePath
-        );
-
-        const sourceInfo = await fs.lstat(sourcePath);
-
-        if (
-            !sourceInfo.isFile() ||
-            sourceInfo.isSymbolicLink() ||
-            sourceInfo.size > 50 * 1024
-        ) {
-            return res.status(400).json({
-                success: false,
-                message: "Source file is invalid or exceeds the 50 KB refinement limit."
-            });
-        }
-
-        // Calculate the corresponding test file path
-        const sourceRelativeToMain = path.posix.relative(
-            "src/main/java",
-            relativeSourcePath
-        );
-
-        const packageDirectory = path.posix.dirname(
-            sourceRelativeToMain
-        );
-
-        const className = path.posix.basename(
-            relativeSourcePath,
-            ".java"
-        );
-
-        const expectedTestClass = className + "Test";
-
-        const testRelativePath = path.posix.join(
-            "src/test/java",
-            packageDirectory,
-            expectedTestClass + ".java"
-        );
-
-        const testPath = getSafeDestination(
-            projectRoot,
-            testRelativePath
-        );
-
-        // Verify existing test file
-        const testInfo = await fs.lstat(testPath);
-
-        if (
-            !testInfo.isFile() ||
-            testInfo.isSymbolicLink() ||
-            testInfo.size > 50 * 1024
-        ) {
-            return res.status(400).json({
-                success: false,
-                message: "Existing test file is invalid or exceeds the 50 KB refinement limit."
-            });
-        }
-
-        // Read source and existing tests
-        const sourceCode = await fs.readFile(
-            sourcePath,
-            "utf8"
-        );
-
-        const existingTestCode = await fs.readFile(
-            testPath,
-            "utf8"
-        );
-
-        // Execute the existing tests to obtain fresh coverage
-        const execution = await runMavenTests(projectRoot);
-
-        if (execution.exitCode !== 0) {
-            return res.status(422).json({
-                success: false,
-                stage: "execution",
-                message: "Existing tests must compile and pass before coverage-guided refinement.",
-                build: {
-                    passed: false,
-                    exitCode: execution.exitCode
-                },
-                output: execution.stdout,
-                errorOutput: execution.stderr
-            });
-        }
-
-        // Read fresh JaCoCo report
-        const jacocoXmlPath = getSafeDestination(
-            projectRoot,
-            "target/site/jacoco/jacoco.xml"
-        );
-
-        const jacocoXml = await fs.readFile(
-            jacocoXmlPath,
-            "utf8"
-        );
-
-        const coverage = extractJacocoCoverage(
-            jacocoXml,
-            relativeSourcePath
-        );
-
-        if (!coverage.targetClass) {
-            return res.status(422).json({
-                success: false,
-                message: "The selected class was not found in the JaCoCo report."
-            });
-        }
-
-        // Ignore constructors when identifying uncovered application methods
-        const applicationMethods = coverage.targetClass.methods.filter(
-            method =>
-                method.name !== "<init>" &&
-                method.name !== "<clinit>"
-        );
-
-        const uncoveredMethods = applicationMethods.filter(method => {
-            const metrics = method.metrics;
-
-            return (
-                (metrics.instructions?.missed || 0) > 0 ||
-                (metrics.branches?.missed || 0) > 0 ||
-                (metrics.lines?.missed || 0) > 0
-            );
-        });
-
-        // Do not call Ollama when application methods are already covered
-        if (uncoveredMethods.length === 0) {
-            return res.json({
-                success: true,
-                refinementNeeded: false,
-                message: "All measured application methods are covered. No additional tests are needed based on the current coverage report.",
-                sourceFile: relativeSourcePath,
-                testFilePath: testRelativePath,
-                coverage: coverage.targetClass.metrics,
-                applicationMethods,
-                modelCalled: false
-            });
-        }
-
-        // Prepare focused coverage feedback
-
-        const sourceLines = sourceCode.split(/\r?\n/);
-
-        // Map uncovered lines to their application methods.
-        // Ignore compiler-generated constructors.
-        const uncoveredApplicationLines = coverage.targetClass.uncoveredLines
-            .map(line => {
-                const owningMethod = coverage.targetClass.methods
-                    .filter(method =>
-                        method.name !== "<init>" &&
-                        method.name !== "<clinit>" &&
-                        method.firstLine !== null &&
-                        method.firstLine <= line.line
-                    )
-                    .sort((a, b) => b.firstLine - a.firstLine)[0];
-
-                return {
-                    ...line,
-                    method: owningMethod?.name || null,
-                    sourceStatement: sourceLines[line.line - 1]?.trim() || ""
-                };
-            })
-            .filter(line =>
-                line.method &&
-                uncoveredMethods.some(method =>
-                    method.name === line.method
-                )
-            );
-
-        const coverageFeedback = {
-            uncoveredMethods: uncoveredMethods.map(method => ({
-                name: method.name,
-                descriptor: method.descriptor,
-                firstLine: method.firstLine,
-                metrics: method.metrics
-            })),
-
-            uncoveredLines: uncoveredApplicationLines,
-
-            uncoveredBranches: uncoveredApplicationLines
-                .filter(line => line.missedBranches > 0)
-                .map(line => ({
-                    line: line.line,
-                    method: line.method,
-                    sourceStatement: line.sourceStatement,
-                    missedBranches: line.missedBranches,
-                    coveredBranches: line.coveredBranches
-                }))
-        };
-
-        const packageMatch = sourceCode.match(
-            /^\s*package\s+([\w.]+)\s*;/m
-        );
-
-        const expectedPackage = packageMatch
-            ? packageMatch[1]
-            : null;
-
-        // Build the refinement prompt
-        let prompt = [
-            "You are an expert Java JUnit 5 unit testing engineer.",
-            "Improve the existing JUnit 5 test class using the actual source code and JaCoCo coverage feedback.",
-            "",
-
-            "STRICT RULES:",
-            "1. Return one complete Java test class named " + expectedTestClass + ".",
-            "2. Preserve the source package exactly.",
-            "3. Use JUnit Jupiter 5 and @Test.",
-            "4. Read the actual Java implementation before selecting test inputs and expected results.",
-            "5. Preserve all existing correct tests.",
-            "6. Focus specifically on the uncovered application methods and source lines.",
-            "7. For EVERY uncovered branch, inspect its source condition and add a test input that exercises an uncovered outcome.",
-            "8. For conditional expressions, reason explicitly about which input makes the condition true and which makes it false.",
-            "9. If a branch represents a boundary or rejection condition, test appropriate boundary or rejected inputs.",
-            "10. Compare every proposed test input against the existing tests.",
-            "11. Do not repeat existing inputs or equivalent test cases.",
-            "12. Do not merely add another typical input when a boundary branch remains uncovered.",
-            "13. Never invent methods, fields, exceptions, or behavior.",
-            "14. Do not test compiler-generated constructors.",
-            "15. Do not include empty @BeforeEach methods.",
-            "16. Every assertion must have the correct expected result.",
-            "17. For double and float assertions, always use assertEquals(expected, actual, 0.000001) or an appropriate delta.",
-            "18. Never use two-argument assertEquals for double or float values.",
-            "19. Do not use reflection or modify the application source.",
-            "20. Return the complete Java source code only, without Markdown fences.",
-            "21. Include the final closing class brace.",
-            "",
-            "Expected package: " + (expectedPackage || "default package"),
-            "",
-            "COVERAGE FEEDBACK:",
-            JSON.stringify(coverageFeedback, null, 2),
-            "",
-            "ORIGINAL JAVA SOURCE:",
-            sourceCode,
-            "",
-            "EXISTING JUNIT TEST CLASS:",
-            existingTestCode
-        ].join("\n");
-
-        // Connect to local Ollama
-        const ollamaUrl =
-            process.env.OLLAMA_BASE_URL ||
-            "http://127.0.0.1:11434";
-
-        const model =
-            process.env.OLLAMA_MODEL ||
-            "qwen2.5-coder:1.5b";
-
-
-
-        // ==========================================
-        // TEST PLANNING AND EXPECTED-VALUE REVIEW
-        // ==========================================
-
-        console.log("[JavTes] Starting test-planning stage.");
-
-        const planningPrompt = [
-            "You are a senior Java unit testing analyst.",
-            "Analyze the production source code before any JUnit code is generated.",
-            "",
-            "Your task is to create a precise test plan.",
-            "",
-            "RULES:",
-            "1. Read the complete source implementation.",
-            "2. Identify every method that should be tested.",
-            "3. Identify every reachable conditional branch.",
-            "4. Identify every distinct return path.",
-            "5. Identify important boundary conditions.",
-            "6. Calculate expected results by tracing the actual source code.",
-            "7. Never use guessed values or assumptions.",
-            "8. For exceptions, identify the exact condition that causes them.",
-            "9. Do not write Java test code.",
-            "10. Do not invent methods, parameters, or behavior.",
-            "",
-            "For each proposed test case, provide:",
-            "- Test scenario",
-            "- Method name",
-            "- Exact input values",
-            "- Expected result or exception",
-            "- Source-code reasoning explaining the result",
-            "- Conditional branch or return path covered",
-            "",
-            "SOURCE CLASS:",
-            className,
-            "",
-            "SOURCE CODE:",
-            sourceCode,
-            "",
-            "Return a complete, clearly structured test plan."
-        ].join("\n");
-
-        const planningResponse = await axios.post(
-            `${ollamaUrl}/api/generate`,
-            {
-                model,
-                prompt: planningPrompt,
-                stream: false,
-                options: {
-                    temperature: 0.0,
-                    num_predict: 1600,
-                    repeat_penalty: 1.15,
-                    top_k: 30,
-                    top_p: 0.8
-                }
-            },
-            {
-                timeout: 180000
-            }
-        );
-
-        const testPlan =
-            planningResponse.data.response?.trim() || "";
-
-        if (
-            !testPlan ||
-            planningResponse.data.done_reason === "length"
-        ) {
-            return res.status(502).json({
-                success: false,
-                message: "The AI could not complete the test plan. Please try again.",
-                stage: "test-planning"
-            });
-        }
-
-        console.log("[JavTes] Test plan generated:", testPlan);
-
-
-        // Review the plan separately before generating JUnit code.
-
-        const planReviewPrompt = [
-            "You are an independent Java test-plan reviewer.",
-            "Review the proposed test plan against the original production source.",
-            "",
-            "Check every expected value by tracing the actual Java implementation.",
-            "Check conditional execution order carefully.",
-            "Check boundary values and return paths.",
-            "Identify incorrect expected values, missing branches, and invented behavior.",
-            "",
-            "Return exactly one of these formats:",
-            "STATUS: PASS",
-            "or",
-            "STATUS: FAIL",
-            "ISSUES:",
-            "- Explain each identified problem.",
-            "",
-            "Do not write Java test code.",
-            "",
-            "ORIGINAL SOURCE CODE:",
-            sourceCode,
-            "",
-            "PROPOSED TEST PLAN:",
-            testPlan
-        ].join("\n");
-
-        const reviewResponse = await axios.post(
-            `${ollamaUrl}/api/generate`,
-            {
-                model,
-                prompt: planReviewPrompt,
-                stream: false,
-                options: {
-                    temperature: 0.0,
-                    num_predict: 800,
-                    repeat_penalty: 1.15,
-                    top_k: 30,
-                    top_p: 0.8
-                }
-            },
-            {
-                timeout: 180000
-            }
-        );
-
-        const planReview =
-            reviewResponse.data.response?.trim() || "";
-
-        console.log("[JavTes] Test plan review:", planReview);
-
-        if (!/^STATUS:\s*PASS\b/im.test(planReview)) {
-            return res.status(422).json({
-                success: false,
-                message: "The test plan did not pass expected-value review.",
-                stage: "test-plan-review",
-                testPlan,
-                review: planReview
-            });
-        }
-
-        // Add the reviewed plan to the existing generation prompt.
-        prompt += [
-            "",
-            "IMPORTANT:",
-            "Generate JUnit tests using the reviewed plan.",
-            "Preserve its test inputs and expected values.",
-            "Do not invent new expected values.",
-            "If you detect a contradiction with the source, follow the source implementation."
-        ].join("\n");
-
-        console.log("[JavTes] Test plan passed review. Starting JUnit generation.");
-
-
-
-        const aiResponse = await axios.post(
-            `${ollamaUrl}/api/generate`,
-            {
-                model,
-                prompt,
-                stream: false,
-                options: {
-                    temperature: 0.1,
-                    num_predict: 2000,
-                    repeat_penalty: 1.15,
-                    top_k: 30,
-                    top_p: 0.8
-                }
-            },
-            {
-                timeout: 180000
-            }
-        );
-
-        let refinedTestCode =
-            aiResponse.data.response?.trim() || "";
-
-        // Remove accidental Markdown fences
-        refinedTestCode = refinedTestCode
-            .replace(/^```(?:java)?\s*/i, "")
-            .replace(/\s*```$/, "")
-            .trim();
-
-        if (
-            !refinedTestCode ||
-            aiResponse.data.done_reason === "length" ||
-            !refinedTestCode.endsWith("}")
-        ) {
-            return res.status(502).json({
-                success: false,
-                message: "Ollama returned empty or incomplete refined test code."
-            });
-        }
-
-        // Validate expected class name
-        const escapedTestClass = expectedTestClass.replace(
-            /[.*+?^${}()|[\]\\]/g,
-            "\\$&"
-        );
-
-        const classDeclaration = new RegExp(
-            "\\bclass\\s+" + escapedTestClass + "\\b"
-        );
-
-        if (!classDeclaration.test(refinedTestCode)) {
-            return res.status(502).json({
-                success: false,
-                message: "The refined test class name is incorrect."
-            });
-        }
-
-        // Validate JUnit declarations
-        // Validate JUnit 5 test annotations.
-
-        const hasJUnit5Annotation =
-            /@(?:org\.junit\.jupiter\.api\.)?Test\b/.test(refinedTestCode);
-
-        const hasTestClass =
-            /\bclass\s+\w+/.test(refinedTestCode);
-
-        if (!hasJUnit5Annotation || !hasTestClass) {
-            return res.status(502).json({
-                success: false,
-                message: "The refined code does not contain a valid JUnit 5 test class."
-            });
-        }
-
-        // Validate package
-        const refinedPackageMatch = refinedTestCode.match(
-            /^\s*package\s+([\w.]+)\s*;/m
-        );
-
-        const refinedPackage = refinedPackageMatch
-            ? refinedPackageMatch[1]
-            : null;
-
-        if (refinedPackage !== expectedPackage) {
-            return res.status(502).json({
-                success: false,
-                message: "The refined test package does not match the source package."
-            });
-        }
-
-        // Return refined code for preview; do not overwrite existing tests.
-        res.json({
-            success: true,
-            refinementNeeded: true,
-            message: "Coverage-guided test refinement generated successfully.",
-            sourceFile: relativeSourcePath,
-            testFilePath: testRelativePath,
-            model,
-            baselineCoverage: coverage.targetClass.metrics,
-            uncoveredMethods,
-            refinedTestCode
-        });
-
-    } catch (error) {
-        console.error(
-            "Coverage-guided refinement error:",
-            error.response?.data || error.message
-        );
-
-        res.status(
-            error.code === "ECONNABORTED" ? 504 : 500
-        ).json({
-            success: false,
-            message:
-                error.code === "ENOENT"
-                    ? "A required source, test, or JaCoCo report file was not found."
-                    : error.code === "ECONNABORTED"
-                        ? "Coverage-guided refinement timed out."
-                        : error.message || "Unable to refine JUnit tests."
-        });
-    }
-});
-
-
-
+// ==========================================
+// GET SINGLE PROJECT
+// GET /api/projects/:id
+// ==========================================
 
 router.get("/:id", async (req, res) => {
     try {
-        if (!mongoose.isValidObjectId(req.params.id)) {
+        const { id } = req.params;
+
+        if (!isValidObjectId(id)) {
             return res.status(400).json({
                 success: false,
                 message: "Invalid project ID."
             });
         }
 
-        const project = await Project.findById(
-            req.params.id
-        );
+        const project = await Project.findById(id);
 
         if (!project) {
             return res.status(404).json({
@@ -3550,20 +4119,21 @@ router.get("/:id", async (req, res) => {
             });
         }
 
-        res.json({
+        return res.status(200).json({
             success: true,
             project
         });
 
     } catch (error) {
         console.error(
-            "Get project error:",
-            error.message
+            "[JavTes] Get single project error:",
+            error
         );
 
-        res.status(500).json({
+        return res.status(500).json({
             success: false,
-            message: error.message
+            message: "Failed to retrieve project.",
+            error: error.message
         });
     }
 });

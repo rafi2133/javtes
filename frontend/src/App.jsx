@@ -20,7 +20,8 @@ import MainLayout from "./components/layout/MainLayout";
 import {
     getProjects,
     createProject,
-    importProject
+    importProject,
+    getProjectById
 } from "./services/projectService";
 
 const pageTitles = {
@@ -42,26 +43,75 @@ const pageTitles = {
     }
 };
 
-function ProjectDetailsRoute({ projects, loading, renderLayout }) {
+// Fetch an individual project directly using its ID.
+function ProjectDetailsRoute({ renderLayout }) {
     const { id } = useParams();
     const navigate = useNavigate();
 
-    const project = projects.find(
-        item => String(item._id || item.id) === id
-    );
+    const [project, setProject] = useState(null);
+    const [loadingProject, setLoadingProject] = useState(true);
+    const [error, setError] = useState("");
 
-    if (loading) {
+    useEffect(() => {
+        let isActive = true;
+
+        const loadProject = async () => {
+            try {
+                setLoadingProject(true);
+                setError("");
+                setProject(null);
+
+                const data = await getProjectById(id);
+
+                if (!data.success || !data.project) {
+                    throw new Error("Project not found.");
+                }
+
+                if (isActive) {
+                    setProject(data.project);
+                }
+            } catch (err) {
+                if (isActive) {
+                    setError(
+                        err.response?.data?.message ||
+                        err.message ||
+                        "Failed to load project."
+                    );
+                }
+            } finally {
+                if (isActive) {
+                    setLoadingProject(false);
+                }
+            }
+        };
+
+        loadProject();
+
+        return () => {
+            isActive = false;
+        };
+    }, [id]);
+
+    if (loadingProject) {
         return renderLayout(
             "projects",
             <p>Loading project...</p>
         );
     }
 
-    if (!project) {
+    if (error || !project) {
         return renderLayout(
             "projects",
             <div className="alert alert-warning">
-                Project not found.
+                <span>{error || "Project not found."}</span>
+
+                <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => navigate("/projects")}
+                >
+                    Back to Projects
+                </button>
             </div>
         );
     }
@@ -85,12 +135,14 @@ function AppContent() {
     const [error, setError] = useState("");
     const [success, setSuccess] = useState("");
 
+    // Load all projects for Dashboard and Projects pages.
     const loadProjects = async () => {
         try {
             setLoading(true);
             setError("");
 
             const data = await getProjects();
+
             setProjects(data.projects || []);
         } catch (err) {
             setError(
@@ -106,6 +158,7 @@ function AppContent() {
         loadProjects();
     }, []);
 
+    // Navigate between application pages.
     const handleNavigate = (page) => {
         const routes = {
             landing: "/",
@@ -116,10 +169,12 @@ function AppContent() {
         };
 
         navigate(routes[page] || "/dashboard");
+
         setError("");
         setSuccess("");
     };
 
+    // Create a new project.
     const handleCreateProject = async (projectData) => {
         try {
             setError("");
@@ -128,6 +183,7 @@ function AppContent() {
             await createProject(projectData);
 
             setSuccess("Project created successfully!");
+
             await loadProjects();
 
             return true;
@@ -141,6 +197,7 @@ function AppContent() {
         }
     };
 
+    // Import a Maven ZIP project.
     const handleImportProject = async (formData) => {
         try {
             setError("");
@@ -149,7 +206,8 @@ function AppContent() {
             const result = await importProject(formData);
 
             setSuccess(
-                result.message || "Project imported successfully!"
+                result.message ||
+                "Project imported successfully!"
             );
 
             await loadProjects();
@@ -165,13 +223,14 @@ function AppContent() {
         }
     };
 
+    // Determine the active sidebar page.
     const currentPath = location.pathname;
 
-    const activePage =
-        currentPath.startsWith("/projects/")
-            ? "projects"
-            : currentPath.split("/")[1] || "landing";
+    const activePage = currentPath.startsWith("/projects/")
+        ? "projects"
+        : currentPath.split("/")[1] || "landing";
 
+    // Shared application layout.
     const renderLayout = (page, content, project = null) => {
         const pageInfo = pageTitles[page] || pageTitles.dashboard;
 
@@ -189,6 +248,7 @@ function AppContent() {
                 {error && (
                     <div className="alert alert-error mb-5">
                         <span>{error}</span>
+
                         <button
                             type="button"
                             className="btn btn-sm btn-ghost"
@@ -202,6 +262,7 @@ function AppContent() {
                 {success && (
                     <div className="alert alert-success mb-5">
                         <span>{success}</span>
+
                         <button
                             type="button"
                             className="btn btn-sm btn-ghost"
@@ -217,6 +278,7 @@ function AppContent() {
         );
     };
 
+    // Open a project using its MongoDB ID.
     const openProject = (project) => {
         const id = project._id || project.id;
 
@@ -227,6 +289,7 @@ function AppContent() {
 
     return (
         <Routes>
+            {/* Landing Page */}
             <Route
                 path="/"
                 element={
@@ -236,6 +299,7 @@ function AppContent() {
                 }
             />
 
+            {/* Dashboard */}
             <Route
                 path="/dashboard"
                 element={renderLayout(
@@ -249,6 +313,7 @@ function AppContent() {
                 )}
             />
 
+            {/* Projects */}
             <Route
                 path="/projects"
                 element={renderLayout(
@@ -263,17 +328,17 @@ function AppContent() {
                 )}
             />
 
+            {/* Individual Project Details */}
             <Route
                 path="/projects/:id"
                 element={
                     <ProjectDetailsRoute
-                        projects={projects}
-                        loading={loading}
                         renderLayout={renderLayout}
                     />
                 }
             />
 
+            {/* Testing Results */}
             <Route
                 path="/testing"
                 element={renderLayout(
@@ -283,10 +348,12 @@ function AppContent() {
                             <h2 className="card-title text-amber-50">
                                 Testing Results
                             </h2>
+
                             <p className="text-amber-50">
                                 Testing results and coverage reports
                                 will be displayed here.
                             </p>
+
                             <p className="text-sm text-base-content/60">
                                 Open a project to generate and execute tests.
                             </p>
@@ -295,6 +362,7 @@ function AppContent() {
                 )}
             />
 
+            {/* Settings */}
             <Route
                 path="/settings"
                 element={renderLayout(
@@ -303,9 +371,14 @@ function AppContent() {
                 )}
             />
 
+            {/* Unknown Routes */}
             <Route
                 path="*"
-                element={<div className="p-8">Page not found.</div>}
+                element={
+                    <div className="p-8">
+                        Page not found.
+                    </div>
+                }
             />
         </Routes>
     );
